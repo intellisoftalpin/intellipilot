@@ -4,7 +4,7 @@ All notable changes to the IntelliPilot backend are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to Semantic Versioning.
 
-## [Unreleased]
+## [0.8.0] - 2026-11-30
 
 ### Added
 - **Meetings outside projects** (V031). A meeting's project is now optional.
@@ -28,6 +28,9 @@ and this project adheres to Semantic Versioning.
 - Plan for live meeting calls: `docs/MEETINGS_CALLS.md`.
 
 ### Changed
+- Version aligned with the frontend and the MCP server at 0.8.0. A minor
+  bump: meetings outside projects change the meetings API, and clients older
+  than 0.8 are asked to update by their compatibility check.
 - `docker/nginx-router.conf`: the large-upload and streaming-download rules
   also cover `/api/v1/meetings/{id}/artifacts` and its downloads.
 - Search returns a meeting outside any project to its invitees (its
