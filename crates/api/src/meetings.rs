@@ -41,12 +41,15 @@ use intellipilot_core::meeting::{
     to_plain_text,
 };
 use intellipilot_core::perms::Permission;
+use intellipilot_core::recurrence::Recurrence;
 use intellipilot_db::attachments as adb;
 use intellipilot_db::backlog::UpdateOutcome;
 use intellipilot_db::meetings::{
     self as mdb, LinkKind, ListScope, MeetingLinks, MeetingNew, MeetingPatch, ProjectFilter,
 };
-use intellipilot_db::{memberships as memdb, projects as projdb, users as udb};
+use intellipilot_db::{
+    calls as cdb, memberships as memdb, projects as projdb, series as sdb, users as udb,
+};
 use serde::{Deserialize, Deserializer, Serialize};
 use time::{Date, Time};
 use utoipa::{IntoParams, ToSchema};
@@ -81,6 +84,7 @@ const MAX_TIMEZONE: usize = 64;
 
 /// A meeting plus its files — the shape every single-meeting endpoint returns.
 #[derive(Debug, Serialize, ToSchema)]
+#[allow(clippy::struct_excessive_bools)] // independent permission flags
 pub struct MeetingDetail {
     #[serde(flatten)]
     pub meeting: Meeting,
@@ -90,6 +94,14 @@ pub struct MeetingDetail {
     pub can_modify: bool,
     /// Whether the caller may delete the meeting.
     pub can_delete: bool,
+    /// Whether calls are switched on and configured on this instance.
+    pub calls_enabled: bool,
+    /// Whether the caller may join the call (invitees and superadmin).
+    pub can_join: bool,
+    /// Whether the caller moderates the call (host, co-hosts, superadmin).
+    pub can_moderate: bool,
+    /// The code guests join with; only for the call's moderators.
+    pub guest_code: Option<String>,
 }
 
 /// Calendar listing: the meetings in range plus a count per day that has any.
@@ -177,6 +189,12 @@ pub struct CreateMeetingRequest {
     pub summary: Option<String>,
     #[serde(default)]
     pub transcript: Option<String>,
+    /// How guests enter the call: `lobby` (default) or `direct`.
+    #[serde(default)]
+    pub guest_mode: Option<String>,
+    /// Record the call automatically (default false).
+    #[serde(default)]
+    pub auto_record: Option<bool>,
     /// Invitees: project members for a project meeting, any active user
     /// otherwise. The creator is added as host either way.
     #[serde(default)]
@@ -184,6 +202,9 @@ pub struct CreateMeetingRequest {
     /// Co-hosts, a subset of `participant_ids`.
     #[serde(default)]
     pub cohost_ids: Vec<Uuid>,
+    /// Make it a recurring series starting with this meeting.
+    #[serde(default)]
+    pub recurrence: Option<Recurrence>,
     #[serde(default)]
     pub issue_ids: Vec<Uuid>,
     #[serde(default)]
@@ -231,11 +252,21 @@ pub struct UpdateMeetingRequest {
     pub summary: Option<String>,
     #[serde(default)]
     pub transcript: Option<String>,
+    /// `lobby` or `direct`.
+    #[serde(default)]
+    pub guest_mode: Option<String>,
+    #[serde(default)]
+    pub auto_record: Option<bool>,
     #[serde(default)]
     pub participant_ids: Option<Vec<Uuid>>,
     /// Replaces the co-host set (a subset of the participants).
     #[serde(default)]
     pub cohost_ids: Option<Vec<Uuid>>,
+    /// Change the repeat rule (`null` = stop repeating after this meeting).
+    /// On a series occurrence this needs `?apply=following`.
+    #[schema(value_type = Option<Recurrence>)]
+    #[serde(default, deserialize_with = "present")]
+    pub recurrence: Option<Option<Recurrence>>,
     #[serde(default)]
     pub issue_ids: Option<Vec<Uuid>>,
     #[serde(default)]
@@ -244,11 +275,40 @@ pub struct UpdateMeetingRequest {
     pub customer_ids: Option<Vec<Uuid>>,
 }
 
+/// Which occurrences of a recurring series an edit or delete applies to.
+#[derive(Debug, Default, Deserialize, IntoParams)]
+pub struct ApplyQuery {
+    /// `this` (default) or `following` (this and every later occurrence).
+    #[serde(default)]
+    pub apply: Option<String>,
+}
+
+impl ApplyQuery {
+    fn following(&self) -> bool {
+        self.apply.as_deref() == Some("following")
+    }
+}
+
+/// Occurrences of a series exist this far ahead.
+const SERIES_HORIZON_DAYS: i64 = 84;
+
+/// The date up to which a series starting on `from` gets occurrences.
+pub(crate) fn series_horizon(from: Date) -> Date {
+    let today = time::OffsetDateTime::now_utc().date();
+    from.max(today)
+        .checked_add(time::Duration::days(SERIES_HORIZON_DAYS))
+        .unwrap_or(from)
+}
+
+fn invalid_recurrence(rid: &str, why: &str) -> Response {
+    invalid(rid, "invalid_recurrence", why)
+}
+
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
 
-fn problem(
+pub(crate) fn problem(
     status: StatusCode,
     code: &'static str,
     title: &str,
@@ -257,7 +317,7 @@ fn problem(
 ) -> Response {
     Problem::new(status, code, title, detail, rid).into_response_with_status(status)
 }
-fn internal(rid: &str) -> Response {
+pub(crate) fn internal(rid: &str) -> Response {
     problem(
         StatusCode::INTERNAL_SERVER_ERROR,
         "internal_error",
@@ -266,13 +326,13 @@ fn internal(rid: &str) -> Response {
         rid,
     )
 }
-fn not_found(rid: &str) -> Response {
+pub(crate) fn not_found(rid: &str) -> Response {
     problem(StatusCode::NOT_FOUND, "not_found", "Not Found", None, rid)
 }
-fn forbidden(rid: &str) -> Response {
+pub(crate) fn forbidden(rid: &str) -> Response {
     problem(StatusCode::FORBIDDEN, "forbidden", "Forbidden", None, rid)
 }
-fn invalid(rid: &str, code: &'static str, detail: &str) -> Response {
+pub(crate) fn invalid(rid: &str, code: &'static str, detail: &str) -> Response {
     problem(
         StatusCode::UNPROCESSABLE_ENTITY,
         code,
@@ -282,7 +342,10 @@ fn invalid(rid: &str, code: &'static str, detail: &str) -> Response {
     )
 }
 
-fn parse_body<T>(body: Result<Json<T>, JsonRejection>, rid: &str) -> Result<T, Response> {
+pub(crate) fn parse_body<T>(
+    body: Result<Json<T>, JsonRejection>,
+    rid: &str,
+) -> Result<T, Response> {
     body.map(|Json(v)| v).map_err(|e| {
         problem(
             StatusCode::BAD_REQUEST,
@@ -321,6 +384,27 @@ fn check_lengths(
         return Err("transcript is too long");
     }
     Ok(())
+}
+
+/// Whether an edit changed who hosts or co-hosts the meeting, or who is
+/// invited (people in a running call then reload their rights).
+fn roles_changed(before: &Meeting, after: &Meeting) -> bool {
+    before.host_id != after.host_id
+        || before.cohost_ids != after.cohost_ids
+        || before.participant_ids != after.participant_ids
+}
+
+/// A guest mode, when given, is `lobby` or `direct`.
+fn guest_mode_ok(mode: Option<&str>) -> bool {
+    mode.is_none_or(|m| matches!(m, "lobby" | "direct"))
+}
+
+fn invalid_guest_mode(rid: &str) -> Response {
+    invalid(
+        rid,
+        "invalid_guest_mode",
+        "guest_mode must be lobby or direct",
+    )
 }
 
 const fn link_error(kind: LinkKind) -> &'static str {
@@ -376,6 +460,15 @@ async fn detail_response(
     let Ok(rights) = rights(client, scope, meeting.id).await else {
         return internal(rid);
     };
+    let Ok(call) = crate::calls::call_rights(client, scope, meeting.id).await else {
+        return internal(rid);
+    };
+    let calls_enabled = cdb::settings(client).await.is_ok_and(|s| s.usable());
+    let guest_code = if call.moderate {
+        cdb::guest_code(client, meeting.id).await.ok().flatten()
+    } else {
+        None
+    };
     let (id, version) = (meeting.id, meeting.version);
     with_etag(
         status,
@@ -386,6 +479,10 @@ async fn detail_response(
             artifacts,
             can_modify: rights.modify,
             can_delete: rights.delete,
+            calls_enabled,
+            can_join: call.join,
+            can_moderate: call.moderate,
+            guest_code,
         },
     )
 }
@@ -396,9 +493,9 @@ async fn detail_response(
 
 /// The caller and the project a meeting lives in, resolved for one request.
 pub(crate) struct Scope {
-    rid: String,
-    actor_id: Uuid,
-    is_superadmin: bool,
+    pub(crate) rid: String,
+    pub(crate) actor_id: Uuid,
+    pub(crate) is_superadmin: bool,
     /// The meeting's project with the caller's role in it; `None` for a
     /// meeting outside any project.
     project: Option<ProjectContext>,
@@ -428,7 +525,7 @@ impl Scope {
         self.project.as_ref().is_some_and(|p| p.has(perm))
     }
 
-    fn deny(&self) -> Response {
+    pub(crate) fn deny(&self) -> Response {
         if self.hide_denied {
             not_found(&self.rid)
         } else {
@@ -448,14 +545,14 @@ impl Scope {
 
 /// What the caller may do with one meeting.
 #[derive(Debug, Clone, Copy, Default)]
-struct Rights {
-    view: bool,
-    modify: bool,
-    delete: bool,
+pub(crate) struct Rights {
+    pub(crate) view: bool,
+    pub(crate) modify: bool,
+    pub(crate) delete: bool,
 }
 
 /// Resolve the caller's rights on meeting `id` (see the module docs).
-async fn rights(
+pub(crate) async fn rights(
     client: &deadpool_postgres::Client,
     scope: &Scope,
     id: Uuid,
@@ -504,7 +601,7 @@ async fn project_context(
 
 /// Scope of a global route on meeting `id`: loads the meeting's project and
 /// the caller's role in it. 404 when the meeting does not exist.
-async fn scope_for_meeting(
+pub(crate) async fn scope_for_meeting(
     state: &AppState,
     user: &AuthUser,
     headers: &HeaderMap,
@@ -638,6 +735,9 @@ async fn create_in(state: &AppState, scope: &Scope, req: CreateMeetingRequest) -
     ) {
         return invalid(rid, "validation_failed", d);
     }
+    if !guest_mode_ok(req.guest_mode.as_deref()) {
+        return invalid_guest_mode(rid);
+    }
     if !times_ok(req.start_time, req.end_time) {
         return invalid(
             rid,
@@ -647,6 +747,11 @@ async fn create_in(state: &AppState, scope: &Scope, req: CreateMeetingRequest) -
     }
     if !cohosts_ok(&req.cohost_ids, &req.participant_ids, Some(scope.actor_id)) {
         return invalid_cohosts(rid);
+    }
+    if let Some(rule) = &req.recurrence
+        && let Err(why) = rule.validate(req.meeting_date)
+    {
+        return invalid_recurrence(rid, why);
     }
     let auth = state.auth();
     let Ok(mut client) = auth.db.pool.get().await else {
@@ -675,6 +780,8 @@ async fn create_in(state: &AppState, scope: &Scope, req: CreateMeetingRequest) -
         description: req.description.as_deref().unwrap_or_default(),
         summary: req.summary.as_deref().unwrap_or_default(),
         transcript: req.transcript.as_deref().unwrap_or_default(),
+        guest_mode: req.guest_mode.as_deref().unwrap_or("lobby"),
+        auto_record: req.auto_record.unwrap_or(false),
     };
     match mdb::create(
         &mut client,
@@ -687,6 +794,25 @@ async fn create_in(state: &AppState, scope: &Scope, req: CreateMeetingRequest) -
     .await
     {
         Ok(m) => {
+            let m = if let Some(rule) = &req.recurrence {
+                let made = async {
+                    let sid =
+                        sdb::create(&client, m.id, m.meeting_date, rule, scope.actor_id).await?;
+                    sdb::extend(&mut client, sid, series_horizon(m.meeting_date)).await?;
+                    mdb::get_by_id(&client, m.id).await
+                }
+                .await;
+                match made {
+                    Ok(Some(m)) => m,
+                    Ok(None) => return internal(rid),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "creating the series failed");
+                        return internal(rid);
+                    }
+                }
+            } else {
+                m
+            };
             scope.publish(state, MeetingEventKind::Created, m.id);
             detail_response(&client, StatusCode::CREATED, m, scope).await
         }
@@ -719,6 +845,7 @@ async fn update_in(
     headers: &HeaderMap,
     id: Uuid,
     req: UpdateMeetingRequest,
+    following: bool,
 ) -> Response {
     let rid = &scope.rid;
     let auth = state.auth();
@@ -745,6 +872,9 @@ async fn update_in(
     ) {
         return invalid(rid, "validation_failed", d);
     }
+    if !guest_mode_ok(req.guest_mode.as_deref()) {
+        return invalid_guest_mode(rid);
+    }
     // The time rule applies to the merged result, not just to the patch.
     let start = req.start_time.unwrap_or(current.start_time);
     let end = req.end_time.unwrap_or(current.end_time);
@@ -760,6 +890,24 @@ async fn update_in(
         && let Err(r) = validate_timezone(&client, tz, rid).await
     {
         return r;
+    }
+    // Recurring series: "following" spreads the edit over later
+    // occurrences; the rule itself changes only that way.
+    let series = current.series_id;
+    let following = following && series.is_some();
+    if following && req.meeting_date.is_some_and(|d| d != current.meeting_date) {
+        return invalid_recurrence(
+            rid,
+            "the date of this and following occurrences cannot be changed at once",
+        );
+    }
+    if series.is_some() && !following && req.recurrence.is_some() {
+        return invalid_recurrence(rid, "changing the repeat rule needs apply=following");
+    }
+    if let Some(Some(rule)) = &req.recurrence
+        && let Err(why) = rule.validate(req.meeting_date.unwrap_or(current.meeting_date))
+    {
+        return invalid_recurrence(rid, why);
     }
 
     // A move to another project (or out of any) needs `meeting.create` in the
@@ -831,6 +979,8 @@ async fn update_in(
         description: req.description.as_deref(),
         summary: req.summary.as_deref(),
         transcript: req.transcript.as_deref(),
+        guest_mode: req.guest_mode.as_deref(),
+        auto_record: req.auto_record,
     };
     match mdb::update(
         &mut client,
@@ -844,6 +994,28 @@ async fn update_in(
     .await
     {
         Ok(UpdateOutcome::Updated(m)) => {
+            let m = match apply_series_edit(
+                &mut client,
+                scope,
+                &current,
+                &patch,
+                &links,
+                req.cohost_ids.as_deref(),
+                req.recurrence.as_ref(),
+                following,
+                m,
+            )
+            .await
+            {
+                Ok(m) => m,
+                Err(e) => {
+                    tracing::warn!(error = %e, "series update failed");
+                    return internal(rid);
+                }
+            };
+            if roles_changed(&current, &m) {
+                crate::calls::notify_roles_changed(state, id).await;
+            }
             if target.is_none() {
                 scope.publish(state, MeetingEventKind::Updated, id);
                 return detail_response(&client, StatusCode::OK, m, scope).await;
@@ -875,18 +1047,80 @@ async fn update_in(
     }
 }
 
-async fn delete_in(state: &AppState, scope: &Scope, id: Uuid) -> Response {
+/// After `m` (an occurrence) was updated: spread the edit over the later
+/// occurrences (`following`), or apply a repeat-rule change. Returns the
+/// meeting as it now is.
+#[allow(clippy::too_many_arguments)]
+async fn apply_series_edit(
+    client: &mut deadpool_postgres::Client,
+    scope: &Scope,
+    current: &Meeting,
+    patch: &MeetingPatch<'_>,
+    links: &MeetingLinks<'_>,
+    cohosts: Option<&[Uuid]>,
+    recurrence: Option<&Option<Recurrence>>,
+    following: bool,
+    m: Meeting,
+) -> Result<Meeting, intellipilot_db::DbError> {
+    let date = m.meeting_date;
+    match (recurrence, current.series_id) {
+        // A new or changed rule: this meeting starts a fresh series; an old
+        // series ends the day before it.
+        (Some(Some(rule)), old) => {
+            if let Some(old) = old {
+                sdb::detach(client, m.id).await?;
+                sdb::end_after(client, old, sdb::day_before(date)).await?;
+            }
+            let sid = sdb::create(client, m.id, date, rule, scope.actor_id).await?;
+            sdb::extend(client, sid, series_horizon(date)).await?;
+        }
+        // Stop repeating after this meeting.
+        (Some(None), Some(old)) => {
+            sdb::end_after(client, old, date).await?;
+        }
+        (Some(None), None) => {}
+        // Same rule: carry the edit to the later occurrences.
+        (None, Some(sid)) if following => {
+            let rest = MeetingPatch {
+                meeting_date: None,
+                ..patch.clone()
+            };
+            for later in sdb::later_occurrences(client, sid, date).await? {
+                let Some(o) = mdb::get_by_id(client, later).await? else {
+                    continue;
+                };
+                mdb::update(client, o.project_id, o.id, o.version, &rest, links, cohosts).await?;
+            }
+        }
+        (None, _) => return Ok(m),
+    }
+    Ok(mdb::get_by_id(client, m.id).await?.unwrap_or(m))
+}
+
+async fn delete_in(state: &AppState, scope: &Scope, id: Uuid, following: bool) -> Response {
     let rid = &scope.rid;
     let Ok(mut client) = state.auth().db.pool.get().await else {
         return internal(rid);
     };
-    match mdb::get(&client, scope.project_id(), id).await {
-        Ok(Some(_)) => {}
+    let current = match mdb::get(&client, scope.project_id(), id).await {
+        Ok(Some(m)) => m,
         Ok(None) => return not_found(rid),
         Err(_) => return internal(rid),
-    }
+    };
     if let Err(r) = require(&client, scope, id, |r| r.delete).await {
         return r;
+    }
+    // This and every later occurrence: the series ends the day before.
+    if following && let Some(sid) = current.series_id {
+        match sdb::end_after(&mut client, sid, sdb::day_before(current.meeting_date)).await {
+            Ok(ids) => {
+                for gone in ids {
+                    scope.publish(state, MeetingEventKind::Deleted, gone);
+                }
+                return StatusCode::NO_CONTENT.into_response();
+            }
+            Err(_) => return internal(rid),
+        }
     }
     match mdb::soft_delete(&mut client, scope.project_id(), id).await {
         Ok(true) => {
@@ -1251,7 +1485,7 @@ pub async fn update(
         Ok(v) => v,
         Err(r) => return r,
     };
-    update_in(&state, &Scope::of_project(ctx), &headers, id, req).await
+    update_in(&state, &Scope::of_project(ctx), &headers, id, req, false).await
 }
 
 /// `DELETE /api/v1/projects/{project_id}/meetings/{meeting_id}` — the
@@ -1265,7 +1499,7 @@ pub async fn delete(
     ctx: ProjectContext,
     Path((_project_id, id)): Path<(Uuid, Uuid)>,
 ) -> Response {
-    delete_in(&state, &Scope::of_project(ctx), id).await
+    delete_in(&state, &Scope::of_project(ctx), id, false).await
 }
 
 /// `POST /api/v1/projects/{project_id}/meetings/{meeting_id}/links/{kind}/{target_id}`
@@ -1562,6 +1796,7 @@ pub async fn global_get(
 /// (`project_id`); a move drops its issue, epic and customer links.
 #[utoipa::path(
     patch, path = "/api/v1/meetings/{meeting_id}", tag = "meetings",
+    params(ApplyQuery),
     request_body = UpdateMeetingRequest,
     responses((status = 200, body = MeetingDetail), (status = 412), (status = 422), (status = 428))
 )]
@@ -1570,6 +1805,7 @@ pub async fn global_update(
     user: AuthUser,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
+    Query(apply): Query<ApplyQuery>,
     body: Result<Json<UpdateMeetingRequest>, JsonRejection>,
 ) -> Response {
     let (scope, _) = match scope_for_meeting(&state, &user, &headers, id).await {
@@ -1580,12 +1816,13 @@ pub async fn global_update(
         Ok(v) => v,
         Err(r) => return r,
     };
-    update_in(&state, &scope, &headers, id, req).await
+    update_in(&state, &scope, &headers, id, req, apply.following()).await
 }
 
 /// `DELETE /api/v1/meetings/{meeting_id}`
 #[utoipa::path(
     delete, path = "/api/v1/meetings/{meeting_id}", tag = "meetings",
+    params(ApplyQuery),
     responses((status = 204), (status = 404))
 )]
 pub async fn global_delete(
@@ -1593,9 +1830,10 @@ pub async fn global_delete(
     user: AuthUser,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
+    Query(apply): Query<ApplyQuery>,
 ) -> Response {
     match scope_for_meeting(&state, &user, &headers, id).await {
-        Ok((scope, _)) => delete_in(&state, &scope, id).await,
+        Ok((scope, _)) => delete_in(&state, &scope, id, apply.following()).await,
         Err(r) => r,
     }
 }

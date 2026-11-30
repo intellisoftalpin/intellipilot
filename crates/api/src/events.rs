@@ -153,6 +153,20 @@ impl EventBus {
         drop(tx.send(event));
     }
 
+    /// Publish a personal event to one user's stream (see [`me_events`]).
+    /// Bus instances are keyed by project or by user; this one is the
+    /// per-user bus ([`AppState::user_events`]).
+    pub fn publish_user(&self, user_id: Uuid, payload: &serde_json::Value) {
+        self.publish(user_id, payload);
+    }
+
+    /// Publish the same personal event to several users.
+    pub fn publish_users(&self, user_ids: &[Uuid], payload: &serde_json::Value) {
+        for u in user_ids {
+            self.publish(*u, payload);
+        }
+    }
+
     /// An issue was created or updated (any field, status move, reorder).
     /// Carries the full entity so clients can apply it without a follow-up
     /// fetch; `actor_id` lets clients suppress self-echo effects.
@@ -309,6 +323,48 @@ pub async fn project_events(State(state): State<AppState>, ctx: ProjectContext) 
                     Ok(ev) => Some((
                         Ok::<Event, std::convert::Infallible>(
                             Event::default().event("change").data(ev.0.as_str()),
+                        ),
+                        rx,
+                    )),
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        Some((Ok(Event::default().event("resync").data("{}")), rx))
+                    }
+                    Err(broadcast::error::RecvError::Closed) => None,
+                },
+            }
+        },
+    );
+    Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(KEEP_ALIVE_SECS))
+                .text("hb"),
+        )
+        .into_response()
+}
+
+/// `GET /api/v1/me/events` — the caller's personal SSE stream.
+///
+/// Carries what concerns one person rather than a project: a meeting he is
+/// invited to starts (`meeting.ring`), goes live or ends (`meeting.live`,
+/// `meeting.ended`), a guest waits in the lobby of a meeting he hosts
+/// (`lobby.request`). Same framing, keep-alive and lifetime as
+/// [`project_events`]; best-effort like everything on these streams.
+pub async fn me_events(State(state): State<AppState>, user: crate::auth::AuthUser) -> Response {
+    let rx = state.user_events.subscribe(user.user_id);
+    let ttl = u64::try_from(ACCESS_TTL_SECS).unwrap_or(900);
+    let deadline = tokio::time::Instant::now()
+        .checked_add(Duration::from_secs(ttl))
+        .unwrap_or_else(tokio::time::Instant::now);
+    let stream = futures::stream::unfold(
+        rx,
+        move |mut rx: broadcast::Receiver<ProjectEvent>| async move {
+            tokio::select! {
+                () = tokio::time::sleep_until(deadline) => None,
+                msg = rx.recv() => match msg {
+                    Ok(ev) => Some((
+                        Ok::<Event, std::convert::Infallible>(
+                            Event::default().event("event").data(ev.0.as_str()),
                         ),
                         rx,
                     )),

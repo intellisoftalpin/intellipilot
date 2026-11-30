@@ -44,6 +44,8 @@ pub enum ArtifactKind {
     Transcript,
     /// The original summary file (its text is also on the meeting).
     Summary,
+    /// The in-call chat log, saved when a call ends.
+    Chat,
     /// Anything else: slides, documents, images.
     Other,
 }
@@ -56,6 +58,7 @@ impl ArtifactKind {
             "recording" => Self::Recording,
             "transcript" => Self::Transcript,
             "summary" => Self::Summary,
+            "chat" => Self::Chat,
             "other" => Self::Other,
             _ => return None,
         })
@@ -68,6 +71,7 @@ impl ArtifactKind {
             Self::Recording => "recording",
             Self::Transcript => "transcript",
             Self::Summary => "summary",
+            Self::Chat => "chat",
             Self::Other => "other",
         }
     }
@@ -115,6 +119,22 @@ pub struct Meeting {
     pub issue_ids: Vec<Uuid>,
     pub epic_ids: Vec<Uuid>,
     pub customer_ids: Vec<Uuid>,
+    /// How guests with the meeting's code enter the call: `lobby` (a host
+    /// admits them) or `direct`.
+    pub guest_mode: String,
+    /// Start recording automatically when the call begins.
+    pub auto_record: bool,
+    /// The scheduled start as an instant (date + start time in `timezone`),
+    /// or null without a start time.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub starts_at: Option<OffsetDateTime>,
+    /// Since when the call is running, or null when nobody is in it.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub live_since: Option<OffsetDateTime>,
+    /// The recurring series this meeting belongs to, or null.
+    pub series_id: Option<Uuid>,
+    /// The series' repeat rule, or null for a one-off meeting.
+    pub recurrence: Option<crate::recurrence::Recurrence>,
     pub version: i32,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
@@ -149,6 +169,14 @@ pub struct MeetingListItem {
     pub file_count: i64,
     pub participant_ids: Vec<Uuid>,
     pub host_id: Option<Uuid>,
+    /// The scheduled start as an instant, or null without a start time.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub starts_at: Option<OffsetDateTime>,
+    /// Since when the call is running, or null when nobody is in it.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub live_since: Option<OffsetDateTime>,
+    /// The recurring series this meeting belongs to, or null.
+    pub series_id: Option<Uuid>,
 }
 
 /// How many meetings fall on one calendar day.

@@ -216,6 +216,8 @@ pub struct AppState {
     pub auth: Option<AuthContext>,
     /// In-process change-feed bus backing the per-project SSE endpoint.
     pub events: Arc<crate::events::EventBus>,
+    /// Personal event streams, keyed by user (`/api/v1/me/events`).
+    pub user_events: Arc<crate::events::EventBus>,
     /// Cached account status + last-activity stamping (V018).
     pub presence: crate::presence::Presence,
     /// Local IP geolocation. Always present; inert until a superadmin enables
@@ -316,6 +318,7 @@ impl AppStateBuilder {
             dev: self.dev,
             auth: self.auth,
             events: Arc::new(crate::events::EventBus::default()),
+            user_events: Arc::new(crate::events::EventBus::default()),
             presence: crate::presence::Presence::default(),
             geoip: self.geoip.unwrap_or_else(|| {
                 // Disabled with no database: harmless, and the binary replaces

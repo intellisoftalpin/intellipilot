@@ -15,10 +15,11 @@ use crate::middleware::{rate_limit, request_id, security_headers};
 use crate::problem::problem_from_domain;
 use crate::state::AppState;
 use crate::{
-    admin, attachments, auth, avatar, backlog, boards, branding, catalog, counts, customers,
-    dashboard, docs, epic_cover, events, health, issue_relations, issues_io, me, me_favorites,
-    me_token, meetings, mfa, milestones, my_work, oidc, openapi, passkeys, project_icon, projects,
-    releases, repositories, search, taxonomy, time_tracking, user_lookup, wiki,
+    admin, attachments, auth, avatar, backlog, boards, branding, calls, catalog, counts, customers,
+    dashboard, docs, epic_cover, events, guests, health, issue_relations, issues_io, me,
+    me_favorites, me_token, meetings, mfa, milestones, my_work, oidc, openapi, passkeys,
+    project_icon, projects, releases, repositories, search, taxonomy, time_tracking, user_lookup,
+    wiki,
 };
 
 /// Knowledge-base routes: the internal wiki and external documentation
@@ -135,6 +136,35 @@ fn meeting_routes(media_limit: usize) -> Router<AppState> {
         )
         // People to invite (and ids to names) for any signed-in user
         .route("/api/v1/users/lookup", get(user_lookup::lookup))
+        // Calls (V032)
+        .route("/api/v1/meetings/{meeting_id}/call", get(calls::get_call))
+        .route("/api/v1/meetings/{meeting_id}/call/join", post(calls::join))
+        .route("/api/v1/meetings/{meeting_id}/call/moderate", post(calls::moderate))
+        .route(
+            "/api/v1/meetings/{meeting_id}/call/chat",
+            get(calls::list_chat).post(calls::send_chat),
+        )
+        .route("/api/v1/meetings/{meeting_id}/guest-code", post(calls::regenerate_guest_code))
+        .route(
+            "/api/v1/admin/calls",
+            get(calls::get_settings).put(calls::update_settings),
+        )
+        .route("/api/v1/admin/calls/test", post(calls::test_settings))
+        // Guests (phase 4): moderators manage the lobby ...
+        .route("/api/v1/meetings/{meeting_id}/call/lobby", get(guests::list_lobby))
+        .route(
+            "/api/v1/meetings/{meeting_id}/call/lobby/{request_id}",
+            post(guests::decide),
+        )
+        // ... and guests themselves, without an account (rate-limited as
+        // unauthenticated requests).
+        .route("/api/v1/guest/meetings/{code}", get(guests::meeting_info))
+        .route("/api/v1/guest/join", post(guests::join))
+        .route("/api/v1/guest/requests/{request_id}", get(guests::poll))
+        .route(
+            "/api/v1/guest/chat",
+            get(guests::list_chat).post(guests::send_chat),
+        )
 }
 
 #[allow(clippy::too_many_lines)] // a flat, readable route table
@@ -586,6 +616,11 @@ pub fn build_router(state: AppState) -> Router {
             // The query-token layer serves browser EventSource clients, which
             // cannot set an Authorization header.
             .route(
+                "/api/v1/me/events",
+                get(events::me_events)
+                    .layer(axum::middleware::from_fn(events::promote_query_token)),
+            )
+            .route(
                 "/api/v1/projects/{project_id}/events",
                 get(events::project_events)
                     .layer(axum::middleware::from_fn(events::promote_query_token)),
@@ -752,6 +787,12 @@ pub fn build_router(state: AppState) -> Router {
                 rate_limit::layer,
             ));
         router = router.merge(api_v1);
+        // LiveKit webhooks: signed with the API secret instead of a session,
+        // and not rate-limited (one server posts every join and leave).
+        router = router.route(
+            "/api/v1/livekit/webhook",
+            post(calls::webhook).layer(axum::extract::DefaultBodyLimit::max(1024 * 1024)),
+        );
     }
 
     // SwaggerUi mounts the spec at "/openapi.json" automatically.

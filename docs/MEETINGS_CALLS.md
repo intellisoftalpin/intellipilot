@@ -2,7 +2,11 @@
 
 Plan for adding live calls (10–20 participants) to IntelliPilot's existing
 project meetings. Status: **phase 1 done** (global meetings, meetings without a
-project, calendar redesign); phases 0 and 2–8 planned.
+project, calendar redesign; 0.8.0); **phases 2 and 3 done** (calls backend
+and call UI; 0.8.1); phase 0 folded into them (verified against a real
+LiveKit server and in browsers). The backend of phases 4–6 (guests,
+recurrence, ringing) ships in 0.8.1 too; their screens, recording (7) and
+hardening (8) follow in patch releases.
 
 Also lifts meetings out of projects: a top-level Meetings menu, and meetings
 whose project is optional.
@@ -156,14 +160,28 @@ is shown to everyone in the call.
 
 ## Deployment
 
-- New compose services: `livekit`, `livekit-egress`, `redis`. Signaling via
-  the existing nginx with TLS.
-- Network: UDP for media (single multiplexed port, e.g. 7882); embedded TURN on
-  443/TLS or 3478/UDP for restrictive networks. Requires a public hostname and
-  a TLS certificate.
+- **Add-on compose file** `docker/compose.livekit.yaml`, layered on
+  `compose.full.yaml` (or `compose.proxied.yaml`):
+  `docker compose -f docker/compose.full.yaml -f docker/compose.livekit.yaml --env-file docker/.env up -d`.
+  Without it Pilot runs as before and calls stay off.
+- **Own hostname** for the media server (`LIVEKIT_DOMAIN`, e.g.
+  `rtc.example.com`): nginx-proxy terminates TLS for it on 443 and gets the
+  certificate, exactly like Pilot's own domain. Signalling (WebSocket) goes
+  through it; Pilot calls the room service internally at
+  `http://livekit:7880`.
+- **Firewall**: 443/tcp (already open), plus **7882/udp** (media, one
+  multiplexed port) and **7881/tcp** (media fallback for networks that block
+  UDP). TURN is off by default; networks that allow only 443 need TURN/TLS on
+  a separate IP or SNI routing (later, optional).
+- **Configuration**: `LIVEKIT_DOMAIN`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`
+  in `docker/.env`; LiveKit reads its whole config from the `LIVEKIT_CONFIG`
+  variable built in the compose file (webhooks go to
+  `http://api:8080/api/v1/livekit/webhook`). Then **Admin → Calls** in Pilot:
+  server URL `wss://$LIVEKIT_DOMAIN`, API URL `http://livekit:7880`, the same
+  key and secret, "Test connection", enable.
+- Recording (phase 7) adds `livekit-egress` and `valkey` to the add-on.
 - Sizing (20 people): LiveKit ≈ 2–4 vCPU; each active recording ≈ 2 vCPU;
   roughly 0.5–1 GB storage per recorded hour.
-- Install docs: firewall ports, TURN, sizing.
 
 ## Phases
 

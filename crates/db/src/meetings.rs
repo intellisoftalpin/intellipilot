@@ -17,6 +17,10 @@ use crate::backlog::UpdateOutcome;
 const COLS: &str = "m.id, m.project_id, m.title, m.meeting_date, m.start_time, m.end_time, \
      m.timezone, m.location, m.description, m.summary, m.transcript, m.created_by, \
      m.version, m.created_at, m.modified_at, \
+     m.guest_mode, m.auto_record, m.starts_at, m.live_since, m.series_id, \
+     (SELECT json_build_object('freq', s.freq, 'interval', s.repeat_every, \
+        'weekdays', s.weekdays, 'until', s.until_date, 'count', s.occurrence_count) \
+      FROM meeting_series s WHERE s.id = m.series_id) AS recurrence, \
      ARRAY(SELECT p.user_id FROM meeting_participants p \
            WHERE p.meeting_id = m.id ORDER BY p.user_id) AS participant_ids, \
      (SELECT p.user_id FROM meeting_participants p \
@@ -35,7 +39,7 @@ const COLS: &str = "m.id, m.project_id, m.title, m.meeting_date, m.start_time, m
 
 /// Columns of a calendar row: no long text, just flags and counts.
 const LIST_COLS: &str = "m.id, m.project_id, m.title, m.meeting_date, m.start_time, \
-     m.end_time, m.timezone, m.location, \
+     m.end_time, m.timezone, m.location, m.starts_at, m.live_since, m.series_id, \
      (m.summary <> '') AS has_summary, (m.transcript <> '') AS has_transcript, \
      (SELECT count(*) FROM attachments a WHERE a.target_type = 'meeting' \
         AND a.target_id = m.id AND a.deleted_at IS NULL AND a.kind = 'recording') \
@@ -70,6 +74,14 @@ fn row_to_meeting(r: &Row) -> Meeting {
         issue_ids: r.get("issue_ids"),
         epic_ids: r.get("epic_ids"),
         customer_ids: r.get("customer_ids"),
+        guest_mode: r.get("guest_mode"),
+        auto_record: r.get("auto_record"),
+        starts_at: r.get("starts_at"),
+        live_since: r.get("live_since"),
+        series_id: r.get("series_id"),
+        recurrence: r
+            .get::<_, Option<serde_json::Value>>("recurrence")
+            .and_then(|v| serde_json::from_value(v).ok()),
         version: r.get("version"),
         created_at: r.get("created_at"),
         modified_at: r.get("modified_at"),
@@ -92,6 +104,9 @@ fn row_to_item(r: &Row) -> MeetingListItem {
         file_count: r.get("file_count"),
         participant_ids: r.get("participant_ids"),
         host_id: r.get("host_id"),
+        starts_at: r.get("starts_at"),
+        live_since: r.get("live_since"),
+        series_id: r.get("series_id"),
     }
 }
 
@@ -224,6 +239,9 @@ pub struct MeetingNew<'a> {
     pub description: &'a str,
     pub summary: &'a str,
     pub transcript: &'a str,
+    /// `lobby` or `direct`.
+    pub guest_mode: &'a str,
+    pub auto_record: bool,
 }
 
 /// A partial meeting edit. `None` leaves a field alone; `Some(None)` clears a
@@ -241,6 +259,8 @@ pub struct MeetingPatch<'a> {
     pub description: Option<&'a str>,
     pub summary: Option<&'a str>,
     pub transcript: Option<&'a str>,
+    pub guest_mode: Option<&'a str>,
+    pub auto_record: Option<bool>,
 }
 
 /// Whether `tz` is a time zone name PostgreSQL knows.
@@ -326,8 +346,9 @@ pub async fn create(
     let row = tx
         .query_one(
             "INSERT INTO meetings (project_id, title, meeting_date, start_time, end_time, \
-               timezone, location, description, summary, transcript, created_by) \
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id",
+               timezone, location, description, summary, transcript, created_by, \
+               guest_mode, auto_record) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING id",
             &[
                 &project_id,
                 &new.title,
@@ -340,6 +361,8 @@ pub async fn create(
                 &new.summary,
                 &new.transcript,
                 &created_by,
+                &new.guest_mode,
+                &new.auto_record,
             ],
         )
         .await?;
@@ -430,7 +453,7 @@ pub async fn update(
     let (end_set, end) = (patch.end_time.is_some(), patch.end_time.flatten());
     let moved = patch.project_id.filter(|new| *new != project_id);
     let (move_set, new_project) = (moved.is_some(), moved.flatten());
-    let params: [&(dyn ToSql + Sync); 23] = [
+    let params: [&(dyn ToSql + Sync); 27] = [
         &id,
         &project_id,
         &expected_version,
@@ -454,6 +477,10 @@ pub async fn update(
         &patch.transcript,
         &move_set,
         &new_project,
+        &patch.guest_mode.is_some(),
+        &patch.guest_mode,
+        &patch.auto_record.is_some(),
+        &patch.auto_record,
     ];
     let updated = tx
         .query_opt(
@@ -468,6 +495,8 @@ pub async fn update(
                summary = CASE WHEN $18::bool THEN $19::text ELSE summary END, \
                transcript = CASE WHEN $20::bool THEN $21::text ELSE transcript END, \
                project_id = CASE WHEN $22::bool THEN $23::uuid ELSE project_id END, \
+               guest_mode = CASE WHEN $24::bool THEN $25::text ELSE guest_mode END, \
+               auto_record = CASE WHEN $26::bool THEN $27::bool ELSE auto_record END, \
                version = version + 1, modified_at = now() \
              WHERE id = $1 AND project_id IS NOT DISTINCT FROM $2 AND version = $3 \
                AND deleted_at IS NULL \

@@ -23,6 +23,7 @@ pub mod my_work;
 pub mod ordering;
 pub mod perms;
 pub mod project;
+pub mod recurrence;
 pub mod release;
 pub mod repo;
 pub mod search;

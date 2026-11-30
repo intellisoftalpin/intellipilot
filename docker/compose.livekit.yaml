@@ -1,0 +1,68 @@
+# LiveKit media server for meeting calls — an add-on to compose.full.yaml or
+# compose.proxied.yaml. Without it Pilot runs exactly as before; calls stay
+# off until a superadmin configures them (Admin → Calls).
+#
+# Usage (with the full stack):
+#   docker compose -f docker/compose.full.yaml -f docker/compose.livekit.yaml \
+#     --env-file docker/.env up -d
+#
+# Needs in docker/.env (see .env.example, "calls"):
+#   LIVEKIT_DOMAIN       own hostname for the media server, e.g. rtc.example.com
+#                        (DNS → this host; nginx-proxy gets it a certificate)
+#   LIVEKIT_API_KEY      any name, e.g. pilot
+#   LIVEKIT_API_SECRET   openssl rand -hex 32
+#
+# Then in Pilot, Admin → Calls:
+#   Server URL  wss://$LIVEKIT_DOMAIN
+#   API URL     http://livekit:7880
+#   API key / secret  the two values above
+#
+# Firewall: open 7881/tcp and 7882/udp on this host (media). Signalling goes
+# through the proxy on 443 like the rest of Pilot.
+#
+# Behind your own reverse proxy (compose.proxied.yaml): proxy
+# https://$LIVEKIT_DOMAIN (WebSocket upgrade on) to
+# ${LIVEKIT_BIND_ADDR}:${LIVEKIT_HTTP_PORT}, default 127.0.0.1:7880.
+
+services:
+  livekit:
+    image: livekit/livekit-server:v1.13.11
+    restart: unless-stopped
+    environment:
+      # nginx-proxy / acme-companion: TLS + WebSocket signalling on 443.
+      VIRTUAL_HOST: ${LIVEKIT_DOMAIN:?set LIVEKIT_DOMAIN in .env}
+      VIRTUAL_PORT: "7880"
+      LETSENCRYPT_HOST: ${LIVEKIT_DOMAIN}
+      # The whole server configuration; LiveKit reads it from this variable.
+      LIVEKIT_CONFIG: |
+        port: 7880
+        log_level: info
+        rtc:
+          # Media: one TCP port (fallback for networks that block UDP) and
+          # one multiplexed UDP port.
+          tcp_port: 7881
+          udp_port: 7882
+          # Learn the public address via STUN; set LIVEKIT_NODE_IP instead
+          # when the host has a fixed public IP or no outbound STUN.
+          use_external_ip: ${LIVEKIT_USE_EXTERNAL_IP:-true}
+          node_ip: "${LIVEKIT_NODE_IP:-}"
+        keys:
+          "${LIVEKIT_API_KEY:?set LIVEKIT_API_KEY in .env}": "${LIVEKIT_API_SECRET:?set LIVEKIT_API_SECRET in .env}"
+        webhook:
+          api_key: "${LIVEKIT_API_KEY}"
+          urls:
+            - http://api:8080/api/v1/livekit/webhook
+        room:
+          # Close an empty room after 5 minutes; a room someone left after
+          # 20 seconds.
+          empty_timeout: 300
+          departure_timeout: 20
+          max_participants: ${LIVEKIT_MAX_PARTICIPANTS:-50}
+    ports:
+      - "7881:7881/tcp"
+      - "7882:7882/udp"
+      # Plain HTTP for an external reverse proxy (compose.proxied.yaml).
+      - "${LIVEKIT_BIND_ADDR:-127.0.0.1}:${LIVEKIT_HTTP_PORT:-7880}:7880"
+    expose:
+      - "7880"
+    networks: [edge]

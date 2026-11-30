@@ -136,6 +136,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let state = builder.build();
     spawn_docs_refresher(state.clone());
+    if state.auth.is_some() {
+        intellipilot_api::calls::spawn_ringer(state.clone());
+    }
     let app = build_router(state);
 
     let bind = std::env::var("INTELLIPILOT_BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());

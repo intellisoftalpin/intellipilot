@@ -4,6 +4,42 @@ All notable changes to the IntelliPilot backend are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to Semantic Versioning.
 
+## [0.8.1] - 2026-11-30
+
+### Added
+- **Live calls in meetings** (V032), on a self-hosted LiveKit server. Pilot
+  is the gatekeeper: it signs short-lived join tokens for invitees (and
+  superadmin), names the room after the meeting, and does every moderation
+  action itself; clients never hold room-admin rights.
+  - Superadmin settings at `/api/v1/admin/calls` (server URL, optional
+    internal API URL, API key, write-only secret) with a connection test
+    (`POST /api/v1/admin/calls/test`). Calls stay off until enabled.
+  - `GET /api/v1/meetings/{id}/call` (live state, participants, raised
+    hands), `POST …/call/join` (token), `POST …/call/moderate` for host and
+    co-hosts: mute one or all, ask to unmute, lower a hand, remove, end the
+    call for everyone. The host cannot be removed by a co-host.
+  - In-call chat: `GET`/`POST …/call/chat`, stored and relayed to the room;
+    when the call ends it is saved to the meeting as a `chat` file.
+  - LiveKit webhooks at `/api/v1/livekit/webhook` (signature checked): the
+    meeting's live state and an attendance record (who, from, to).
+  - `MeetingDetail` gains `calls_enabled`, `can_join`, `can_moderate`.
+- **Guests without an account.** Every meeting has a guest code
+  (`xxx-xxxx-xxx`, shown to host and co-hosts, regenerable with
+  `POST …/guest-code`). Guests enter it at `/api/v1/guest/…` with a name and
+  either wait in a lobby the host admits from (`GET …/call/lobby`,
+  `POST …/call/lobby/{request}`) or join directly (`guest_mode`).
+- **Recurring meetings.** `recurrence` on create and update (daily, weekly on
+  chosen weekdays, monthly; every N; until a date or N times). Occurrences
+  are ordinary meetings created 12 weeks ahead and extended in the
+  background; they share invitees, roles, links and the guest code, which
+  opens the current or next occurrence. `?apply=this|following` on update
+  and delete; a changed rule starts a new series from that occurrence.
+- **Ringing.** `GET /api/v1/me/events` is a personal event stream
+  (`meeting.ring` at the start time, `meeting.live`, `meeting.ended`,
+  `lobby.request`), fed by a background task that rings invitees once.
+- Docker: `docker/compose.livekit.yaml` adds a LiveKit server to the stack
+  (`livekit/livekit-server` v1.13.11); see `docs/MEETINGS_CALLS.md`.
+
 ## [0.8.0] - 2026-11-30
 
 ### Added
