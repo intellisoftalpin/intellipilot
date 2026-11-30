@@ -29,12 +29,21 @@ ignore = [
     "RUSTSEC-2023-0071",
     # RUSTSEC-2026-0387 — `crypto-bigint` 0.5 timing variability.
     #
-    # Reachable only through `openidconnect` 4.0.1 (latest) via `p256`/`p384`
-    # 0.13, for ES256/ES384 *verification* of ID tokens with the provider's
-    # public keys; every input is public, no EC private key exists here. The
-    # fix (0.7.6) needs `elliptic-curve` 0.14, which `openidconnect` does not
-    # use yet. Re-evaluate at every dependency bump.
+    # Not compiled: since `openidconnect` 4.1.0 the 0.5 copy is in Cargo.lock
+    # only via `ssh-key` 0.6's optional `p256`/`p384`/`p521` features, which we
+    # do not enable. Re-evaluate when `ssh-key` 0.7 is released.
     "RUSTSEC-2026-0387",
+    # RUSTSEC-2026-0620 — `curve25519-dalek` AVX-512 backend bug.
+    #
+    # 4.0.0–4.1.3 are affected only when built with a nightly compiler; we
+    # build on the pinned stable toolchain. 4.1.3 comes only via `ssh-key` 0.6
+    # (`ed25519`); the fix needs `ssh-key` 0.7 (release candidate only).
+    "RUSTSEC-2026-0620",
+    # RUSTSEC-2026-0543 — `chrono` unmaintained (informational).
+    #
+    # No fixed release exists; a mandatory dependency of `openidconnect` and
+    # `oauth2`. Our code uses `time`. Re-evaluate when they move off `chrono`.
+    "RUSTSEC-2026-0543",
 ]
 
 # --- Licenses ----------------------------------------------------------------

@@ -164,6 +164,21 @@ use crate::problem::{FieldErrorView, Problem};
         crate::meetings::delete_artifact,
         crate::meetings::import_transcript,
         crate::meetings::import_summary,
+        crate::meetings::global_list,
+        crate::meetings::global_create,
+        crate::meetings::global_get,
+        crate::meetings::global_update,
+        crate::meetings::global_delete,
+        crate::meetings::global_add_link,
+        crate::meetings::global_remove_link,
+        crate::meetings::global_list_artifacts,
+        crate::meetings::global_upload_artifact,
+        crate::meetings::global_delete_artifact,
+        crate::meetings::global_artifact_url,
+        crate::meetings::global_artifact_download,
+        crate::meetings::global_import_transcript,
+        crate::meetings::global_import_summary,
+        crate::user_lookup::lookup,
     ),
     components(schemas(
         LiveResponse,
@@ -385,6 +400,8 @@ use crate::problem::{FieldErrorView, Problem};
         crate::meetings::MeetingArtifactsResponse,
         crate::meetings::CreateMeetingRequest,
         crate::meetings::UpdateMeetingRequest,
+        crate::user_lookup::LookupResponse,
+        intellipilot_core::user::UserLookup,
     ))
 )]
 pub struct ApiDoc;

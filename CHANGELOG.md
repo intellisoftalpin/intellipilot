@@ -4,6 +4,53 @@ All notable changes to the IntelliPilot backend are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to Semantic Versioning.
 
+## [Unreleased]
+
+### Added
+- **Meetings outside projects** (V031). A meeting's project is now optional.
+  Any signed-in user may create one and invite any active user; only its
+  invitees and superadmin can see it (details, minutes, files, search).
+- **Meeting roles.** The creator is the host (backfilled for existing
+  meetings); the host names co-hosts. Invitees see a meeting, host and
+  co-hosts edit it, the host deletes it — on top of the project role
+  permissions for project meetings. The host cannot be uninvited.
+- **Project-independent meeting API** under `/api/v1/meetings`: the caller's
+  calendar across projects (`scope=invited|visible`, `project_id=<id>|none`),
+  create with an optional project, get / update / delete, links, files with
+  signed download URLs, transcript and summary import. Responses carry
+  `host_id`, `cohost_ids`, `can_modify` and `can_delete`. The existing
+  `/api/v1/projects/{id}/meetings` routes are unchanged.
+- **Moving a meeting** between projects or out of any (`PATCH project_id`):
+  every invitee must be a member of the target project; the issue, epic and
+  customer links of the old project are dropped; files follow the meeting.
+- `GET /api/v1/users/lookup?q=` / `?ids=` — id, username, full name and
+  avatar of active users, for invite pickers (no email).
+- Plan for live meeting calls: `docs/MEETINGS_CALLS.md`.
+
+### Changed
+- `docker/nginx-router.conf`: the large-upload and streaming-download rules
+  also cover `/api/v1/meetings/{id}/artifacts` and its downloads.
+- Search returns a meeting outside any project to its invitees (its
+  `project_id` is null); invitees also find project meetings they are
+  invited to.
+
+### Security
+- **New RustSec advisories fixed:** `lettre` 0.11.22 → 0.11.24
+  (RUSTSEC-2026-0560..0565), `ammonia` 4.2.4 → 4.2.5 (RUSTSEC-2026-0533),
+  `cookie` 0.18.1 → 0.18.3 (RUSTSEC-2026-0594), `url` 2.5.8 → 2.5.9
+  (RUSTSEC-2026-0592), `libz-sys` 1.1.29 → 1.1.33 (RUSTSEC-2026-0418, -0544),
+  `orion` 0.17.14 → 0.17.16 (RUSTSEC-2026-0426, -0428), `quinn-udp` 0.5.14
+  → 0.5.16 (RUSTSEC-2026-0538), `rustix` 1.1.4 → 1.1.6 (RUSTSEC-2026-0486).
+- **`openidconnect` 4.0.1 → 4.1.0**, which moves ID-token verification to
+  `p256`/`p384` 0.14 (fixed `crypto-bigint`) and `ed25519-dalek` 3.
+- **Ignored with a written justification** in `audit.toml`,
+  `.cargo/audit.toml` and `deny.toml`: RUSTSEC-2026-0620 (`curve25519-dalek`
+  4.1.3, affected only when built with a nightly compiler; reached via
+  `ssh-key` 0.6, whose fix is still a release candidate) and
+  RUSTSEC-2026-0543 (`chrono` unmaintained, required by `openidconnect`). The
+  RUSTSEC-2026-0387 justification is updated: `crypto-bigint` 0.5 is no
+  longer compiled.
+
 ## [0.7.18] - 2026-10-28
 
 ### Security

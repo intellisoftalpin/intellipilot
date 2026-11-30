@@ -180,3 +180,16 @@ pub struct ProfileUpdate {
     pub mood_emoji: Option<String>,
     pub mood_text: Option<String>,
 }
+
+/// A person as pickers show him (e.g. inviting to a meeting): no email, no
+/// account details.
+#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
+pub struct UserLookup {
+    pub id: Uuid,
+    pub username: String,
+    pub full_name: String,
+    pub avatar_kind: String,
+    pub avatar_emoji: String,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub avatar_updated_at: Option<time::OffsetDateTime>,
+}

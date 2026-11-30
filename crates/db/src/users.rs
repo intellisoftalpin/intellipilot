@@ -1,5 +1,6 @@
 //! User persistence.
 
+use intellipilot_core::user::UserLookup;
 use intellipilot_core::user::{
     AdminUserRow, NewUser, NewUserWithFlags, OutToday, ProfileCard, ProfileUpdate, SessionInfo,
     TwoFactorStatus, User,
@@ -1350,4 +1351,70 @@ pub async fn has_local_password(
         )
         .await?;
     Ok(row.is_some_and(|r| r.get::<_, bool>("present")))
+}
+
+fn row_to_lookup(r: &tokio_postgres::Row) -> UserLookup {
+    UserLookup {
+        id: r.get("id"),
+        username: r.get("username"),
+        full_name: r.get("full_name"),
+        avatar_kind: r.get("avatar_kind"),
+        avatar_emoji: r.get("avatar_emoji"),
+        avatar_updated_at: r.get("avatar_updated_at"),
+    }
+}
+
+const LOOKUP_COLS: &str = "id, username, full_name, avatar_kind, \
+     COALESCE(avatar_emoji, '') AS avatar_emoji, avatar_updated_at";
+
+/// Active, unbanned people whose username or full name contains `q`
+/// (case-insensitive), best matches first. Never the INTELLIBOT actor.
+pub async fn lookup_by_text(
+    client: &deadpool_postgres::Client,
+    q: &str,
+    limit: i64,
+) -> Result<Vec<UserLookup>, DbError> {
+    let pattern = format!(
+        "%{}%",
+        q.replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_")
+    );
+    let rows = client
+        .query(
+            &format!(
+                "SELECT {LOOKUP_COLS} FROM users \
+                 WHERE is_active AND deleted_at IS NULL AND banned_at IS NULL AND id <> $3 \
+                   AND (username ILIKE $1 OR full_name ILIKE $1) \
+                 ORDER BY (lower(username) = lower($4) OR lower(full_name) = lower($4)) DESC, \
+                          lower(COALESCE(NULLIF(full_name, ''), username)) \
+                 LIMIT $2"
+            ),
+            &[
+                &pattern,
+                &limit,
+                &intellipilot_core::app_token::INTELLIBOT_USER_ID,
+                &q,
+            ],
+        )
+        .await?;
+    Ok(rows.iter().map(row_to_lookup).collect())
+}
+
+/// The named people (deactivated ones included, so past invitees keep their
+/// names); unknown and deleted ids are skipped.
+pub async fn lookup_by_ids(
+    client: &deadpool_postgres::Client,
+    ids: &[Uuid],
+) -> Result<Vec<UserLookup>, DbError> {
+    let rows = client
+        .query(
+            &format!(
+                "SELECT {LOOKUP_COLS} FROM users \
+                 WHERE id = ANY($1) AND deleted_at IS NULL ORDER BY id"
+            ),
+            &[&ids],
+        )
+        .await?;
+    Ok(rows.iter().map(row_to_lookup).collect())
 }

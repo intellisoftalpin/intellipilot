@@ -27,9 +27,11 @@ fn row_to_attachment(r: &Row) -> Attachment {
     }
 }
 
+/// Record a file. `project_id` is `None` only for a meeting outside any
+/// project (enforced by a check constraint).
 pub async fn create(
     client: &deadpool_postgres::Client,
-    project_id: Uuid,
+    project_id: Option<Uuid>,
     target_type: &str,
     target_id: Uuid,
     uploader_id: Uuid,
@@ -84,12 +86,12 @@ pub async fn list(
 /// Fetch an attachment's public metadata (not deleted).
 pub async fn get(
     client: &deadpool_postgres::Client,
-    project_id: Uuid,
+    project_id: Option<Uuid>,
     id: Uuid,
 ) -> Result<Option<Attachment>, DbError> {
     let row = client
         .query_opt(
-            &format!("SELECT {COLS} FROM attachments WHERE id=$1 AND project_id=$2 AND deleted_at IS NULL"),
+            &format!("SELECT {COLS} FROM attachments WHERE id=$1 AND project_id IS NOT DISTINCT FROM $2 AND deleted_at IS NULL"),
             &[&id, &project_id],
         )
         .await?;
@@ -99,12 +101,13 @@ pub async fn get(
 /// Fetch the internal storage key for a live attachment (for download).
 pub async fn storage_key(
     client: &deadpool_postgres::Client,
-    project_id: Uuid,
+    project_id: Option<Uuid>,
     id: Uuid,
 ) -> Result<Option<String>, DbError> {
     let row = client
         .query_opt(
-            "SELECT storage_key FROM attachments WHERE id=$1 AND project_id=$2 AND deleted_at IS NULL",
+            "SELECT storage_key FROM attachments \
+             WHERE id=$1 AND project_id IS NOT DISTINCT FROM $2 AND deleted_at IS NULL",
             &[&id, &project_id],
         )
         .await?;
@@ -113,12 +116,13 @@ pub async fn storage_key(
 
 pub async fn soft_delete(
     client: &deadpool_postgres::Client,
-    project_id: Uuid,
+    project_id: Option<Uuid>,
     id: Uuid,
 ) -> Result<bool, DbError> {
     let n = client
         .execute(
-            "UPDATE attachments SET deleted_at=now() WHERE id=$1 AND project_id=$2 AND deleted_at IS NULL",
+            "UPDATE attachments SET deleted_at=now() \
+             WHERE id=$1 AND project_id IS NOT DISTINCT FROM $2 AND deleted_at IS NULL",
             &[&id, &project_id],
         )
         .await?;

@@ -10,7 +10,8 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct Attachment {
     pub id: Uuid,
-    pub project_id: Uuid,
+    /// Null only for files of a meeting outside any project.
+    pub project_id: Option<Uuid>,
     pub target_type: String,
     pub target_id: Uuid,
     pub uploader_id: Option<Uuid>,

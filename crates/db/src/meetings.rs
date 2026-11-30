@@ -2,7 +2,7 @@
 //! Meeting files live in `attachments` (target_type `meeting`).
 #![allow(clippy::too_many_lines)]
 
-use intellipilot_core::meeting::{Meeting, MeetingListItem};
+use intellipilot_core::meeting::{Meeting, MeetingListItem, MeetingRole};
 use time::{Date, Time};
 use tokio_postgres::Row;
 use tokio_postgres::types::ToSql;
@@ -19,6 +19,10 @@ const COLS: &str = "m.id, m.project_id, m.title, m.meeting_date, m.start_time, m
      m.version, m.created_at, m.modified_at, \
      ARRAY(SELECT p.user_id FROM meeting_participants p \
            WHERE p.meeting_id = m.id ORDER BY p.user_id) AS participant_ids, \
+     (SELECT p.user_id FROM meeting_participants p \
+        WHERE p.meeting_id = m.id AND p.role = 'host') AS host_id, \
+     ARRAY(SELECT p.user_id FROM meeting_participants p \
+           WHERE p.meeting_id = m.id AND p.role = 'cohost' ORDER BY p.user_id) AS cohost_ids, \
      ARRAY(SELECT mi.issue_id FROM meeting_issues mi \
            JOIN issues i ON i.id = mi.issue_id AND i.deleted_at IS NULL \
            WHERE mi.meeting_id = m.id ORDER BY i.ref) AS issue_ids, \
@@ -39,7 +43,9 @@ const LIST_COLS: &str = "m.id, m.project_id, m.title, m.meeting_date, m.start_ti
      (SELECT count(*) FROM attachments a WHERE a.target_type = 'meeting' \
         AND a.target_id = m.id AND a.deleted_at IS NULL) AS file_count, \
      ARRAY(SELECT p.user_id FROM meeting_participants p \
-           WHERE p.meeting_id = m.id ORDER BY p.user_id) AS participant_ids";
+           WHERE p.meeting_id = m.id ORDER BY p.user_id) AS participant_ids, \
+     (SELECT p.user_id FROM meeting_participants p \
+        WHERE p.meeting_id = m.id AND p.role = 'host') AS host_id";
 
 /// Calendar order: by day, then untimed meetings first, then by start.
 const LIST_ORDER: &str = "m.meeting_date, m.start_time NULLS FIRST, m.title, m.id";
@@ -59,6 +65,8 @@ fn row_to_meeting(r: &Row) -> Meeting {
         transcript: r.get("transcript"),
         created_by: r.get("created_by"),
         participant_ids: r.get("participant_ids"),
+        host_id: r.get("host_id"),
+        cohost_ids: r.get("cohost_ids"),
         issue_ids: r.get("issue_ids"),
         epic_ids: r.get("epic_ids"),
         customer_ids: r.get("customer_ids"),
@@ -83,6 +91,7 @@ fn row_to_item(r: &Row) -> MeetingListItem {
         recording_count: r.get("recording_count"),
         file_count: r.get("file_count"),
         participant_ids: r.get("participant_ids"),
+        host_id: r.get("host_id"),
     }
 }
 
@@ -162,11 +171,19 @@ impl<'a> MeetingLinks<'a> {
     }
 }
 
-/// Check that every id is a valid target of `kind` in the project. Returns
-/// the first kind with an invalid id, if any.
+/// Participants of a meeting outside any project: any active, unbanned
+/// person (never the INTELLIBOT system actor).
+const ACTIVE_USERS_SQL: &str = "SELECT count(*) AS n FROM users \
+     WHERE id = ANY($1) AND is_active AND deleted_at IS NULL AND banned_at IS NULL \
+       AND id <> 'b0700000-0000-7000-8000-000000000000'::uuid";
+
+/// The first link kind holding an id that is invalid for `project_id`.
+///
+/// `None` project: participants may be any active users, and no issue, epic
+/// or customer can be linked.
 pub async fn invalid_link(
     client: &deadpool_postgres::Client,
-    project_id: Uuid,
+    project_id: Option<Uuid>,
     links: &MeetingLinks<'_>,
 ) -> Result<Option<LinkKind>, DbError> {
     for (kind, ids) in links.sets() {
@@ -177,10 +194,17 @@ pub async fn invalid_link(
         if distinct.is_empty() {
             continue;
         }
-        let n: i64 = client
-            .query_one(kind.valid_targets_sql(), &[&distinct, &project_id])
-            .await?
-            .get("n");
+        let n: i64 = match (project_id, kind) {
+            (Some(pid), _) => client
+                .query_one(kind.valid_targets_sql(), &[&distinct, &pid])
+                .await?
+                .get("n"),
+            (None, LinkKind::Participants) => client
+                .query_one(ACTIVE_USERS_SQL, &[&distinct])
+                .await?
+                .get("n"),
+            (None, _) => return Ok(Some(kind)),
+        };
         if usize::try_from(n).ok() != Some(distinct.len()) {
             return Ok(Some(kind));
         }
@@ -206,6 +230,8 @@ pub struct MeetingNew<'a> {
 /// nullable one.
 #[derive(Debug, Default, Clone)]
 pub struct MeetingPatch<'a> {
+    /// `Some(new)` moves the meeting (`Some(None)` = out of any project).
+    pub project_id: Option<Option<Uuid>>,
     pub title: Option<&'a str>,
     pub meeting_date: Option<Date>,
     pub start_time: Option<Option<Time>>,
@@ -239,11 +265,21 @@ async fn replace_links(
     for (kind, ids) in links.sets() {
         let Some(ids) = ids else { continue };
         let (table, col) = kind.table();
-        tx.execute(
-            &format!("DELETE FROM {table} WHERE meeting_id = $1"),
-            &[&meeting_id],
-        )
-        .await?;
+        if kind == LinkKind::Participants {
+            // Existing participants keep their role; the host always stays.
+            tx.execute(
+                "DELETE FROM meeting_participants \
+                 WHERE meeting_id = $1 AND role <> 'host' AND NOT (user_id = ANY($2))",
+                &[&meeting_id, &ids],
+            )
+            .await?;
+        } else {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE meeting_id = $1"),
+                &[&meeting_id],
+            )
+            .await?;
+        }
         tx.execute(
             &format!(
                 "INSERT INTO {table} (meeting_id, {col}) \
@@ -256,12 +292,35 @@ async fn replace_links(
     Ok(())
 }
 
+/// Replace the co-host set (`None` leaves it alone). Only current
+/// participants other than the host can be co-hosts; others are ignored.
+async fn replace_cohosts(
+    tx: &deadpool_postgres::Transaction<'_>,
+    meeting_id: Uuid,
+    cohost_ids: Option<&[Uuid]>,
+) -> Result<(), DbError> {
+    let Some(ids) = cohost_ids else {
+        return Ok(());
+    };
+    tx.execute(
+        "UPDATE meeting_participants SET role = CASE WHEN user_id = ANY($2) \
+             THEN 'cohost' ELSE 'participant' END \
+         WHERE meeting_id = $1 AND role <> 'host'",
+        &[&meeting_id, &ids],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Create a meeting (`project_id` `None` = outside any project). The creator
+/// becomes its host and a participant.
 pub async fn create(
     client: &mut deadpool_postgres::Client,
-    project_id: Uuid,
+    project_id: Option<Uuid>,
     created_by: Uuid,
     new: &MeetingNew<'_>,
     links: &MeetingLinks<'_>,
+    cohost_ids: Option<&[Uuid]>,
 ) -> Result<Meeting, DbError> {
     let tx = client.transaction().await?;
     let row = tx
@@ -285,7 +344,13 @@ pub async fn create(
         )
         .await?;
     let id: Uuid = row.get("id");
+    tx.execute(
+        "INSERT INTO meeting_participants (meeting_id, user_id, role) VALUES ($1, $2, 'host')",
+        &[&id, &created_by],
+    )
+    .await?;
     replace_links(&tx, id, links).await?;
+    replace_cohosts(&tx, id, cohost_ids).await?;
     let row = tx
         .query_one(
             &format!("SELECT {COLS} FROM meetings m WHERE m.id = $1"),
@@ -296,16 +361,18 @@ pub async fn create(
     Ok(row_to_meeting(&row))
 }
 
+/// A live meeting of `project_id` (`None` = of no project).
 pub async fn get(
     client: &deadpool_postgres::Client,
-    project_id: Uuid,
+    project_id: Option<Uuid>,
     id: Uuid,
 ) -> Result<Option<Meeting>, DbError> {
     let row = client
         .query_opt(
             &format!(
                 "SELECT {COLS} FROM meetings m \
-                 WHERE m.id = $1 AND m.project_id = $2 AND m.deleted_at IS NULL"
+                 WHERE m.id = $1 AND m.project_id IS NOT DISTINCT FROM $2 \
+                   AND m.deleted_at IS NULL"
             ),
             &[&id, &project_id],
         )
@@ -313,19 +380,57 @@ pub async fn get(
     Ok(row.as_ref().map(row_to_meeting))
 }
 
+/// A live meeting by id alone, whatever its project.
+pub async fn get_by_id(
+    client: &deadpool_postgres::Client,
+    id: Uuid,
+) -> Result<Option<Meeting>, DbError> {
+    let row = client
+        .query_opt(
+            &format!("SELECT {COLS} FROM meetings m WHERE m.id = $1 AND m.deleted_at IS NULL"),
+            &[&id],
+        )
+        .await?;
+    Ok(row.as_ref().map(row_to_meeting))
+}
+
+/// The user's role in a live meeting, if he is invited.
+pub async fn role_of(
+    client: &deadpool_postgres::Client,
+    meeting_id: Uuid,
+    user_id: Uuid,
+) -> Result<Option<MeetingRole>, DbError> {
+    let row = client
+        .query_opt(
+            "SELECT p.role FROM meeting_participants p \
+             JOIN meetings m ON m.id = p.meeting_id AND m.deleted_at IS NULL \
+             WHERE p.meeting_id = $1 AND p.user_id = $2",
+            &[&meeting_id, &user_id],
+        )
+        .await?;
+    Ok(row.and_then(|r| MeetingRole::parse(r.get::<_, &str>("role"))))
+}
+
 /// Apply a patch and/or replace link sets, guarded by `expected_version`.
+///
+/// A project move (`patch.project_id`) drops the issue, epic and customer
+/// links (they belong to the old project) and re-homes the meeting's files
+/// and search entry. Link sets in `links` are applied after the move.
 pub async fn update(
     client: &mut deadpool_postgres::Client,
-    project_id: Uuid,
+    project_id: Option<Uuid>,
     id: Uuid,
     expected_version: i32,
     patch: &MeetingPatch<'_>,
     links: &MeetingLinks<'_>,
+    cohost_ids: Option<&[Uuid]>,
 ) -> Result<UpdateOutcome<Meeting>, DbError> {
     let tx = client.transaction().await?;
     let (start_set, start) = (patch.start_time.is_some(), patch.start_time.flatten());
     let (end_set, end) = (patch.end_time.is_some(), patch.end_time.flatten());
-    let params: [&(dyn ToSql + Sync); 21] = [
+    let moved = patch.project_id.filter(|new| *new != project_id);
+    let (move_set, new_project) = (moved.is_some(), moved.flatten());
+    let params: [&(dyn ToSql + Sync); 23] = [
         &id,
         &project_id,
         &expected_version,
@@ -347,6 +452,8 @@ pub async fn update(
         &patch.summary,
         &patch.transcript.is_some(),
         &patch.transcript,
+        &move_set,
+        &new_project,
     ];
     let updated = tx
         .query_opt(
@@ -360,8 +467,10 @@ pub async fn update(
                description = CASE WHEN $16::bool THEN $17::text ELSE description END, \
                summary = CASE WHEN $18::bool THEN $19::text ELSE summary END, \
                transcript = CASE WHEN $20::bool THEN $21::text ELSE transcript END, \
+               project_id = CASE WHEN $22::bool THEN $23::uuid ELSE project_id END, \
                version = version + 1, modified_at = now() \
-             WHERE id = $1 AND project_id = $2 AND version = $3 AND deleted_at IS NULL \
+             WHERE id = $1 AND project_id IS NOT DISTINCT FROM $2 AND version = $3 \
+               AND deleted_at IS NULL \
              RETURNING id",
             &params,
         )
@@ -369,7 +478,8 @@ pub async fn update(
     if updated.is_none() {
         let exists = tx
             .query_opt(
-                "SELECT 1 FROM meetings WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL",
+                "SELECT 1 FROM meetings WHERE id = $1 AND project_id IS NOT DISTINCT FROM $2 \
+                 AND deleted_at IS NULL",
                 &[&id, &project_id],
             )
             .await?
@@ -381,7 +491,23 @@ pub async fn update(
             UpdateOutcome::NotFound
         });
     }
+    if move_set {
+        for table in ["meeting_issues", "meeting_epics", "meeting_customers"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE meeting_id = $1"),
+                &[&id],
+            )
+            .await?;
+        }
+        tx.execute(
+            "UPDATE attachments SET project_id = $2 \
+             WHERE target_type = 'meeting' AND target_id = $1",
+            &[&id, &new_project],
+        )
+        .await?;
+    }
     replace_links(&tx, id, links).await?;
+    replace_cohosts(&tx, id, cohost_ids).await?;
     let row = tx
         .query_one(
             &format!("SELECT {COLS} FROM meetings m WHERE m.id = $1"),
@@ -396,7 +522,7 @@ pub async fn update(
 /// version. Returns `None` when the meeting does not exist.
 pub async fn set_text(
     client: &deadpool_postgres::Client,
-    project_id: Uuid,
+    project_id: Option<Uuid>,
     id: Uuid,
     transcript: Option<&str>,
     summary: Option<&str>,
@@ -406,7 +532,7 @@ pub async fn set_text(
             "UPDATE meetings SET \
                transcript = COALESCE($3, transcript), summary = COALESCE($4, summary), \
                version = version + 1, modified_at = now() \
-             WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL",
+             WHERE id = $1 AND project_id IS NOT DISTINCT FROM $2 AND deleted_at IS NULL",
             &[&id, &project_id, &transcript, &summary],
         )
         .await?;
@@ -420,7 +546,7 @@ pub async fn set_text(
 /// the set actually changed. Returns `None` when the meeting does not exist.
 pub async fn toggle_link(
     client: &mut deadpool_postgres::Client,
-    project_id: Uuid,
+    project_id: Option<Uuid>,
     id: Uuid,
     kind: LinkKind,
     target: Uuid,
@@ -429,8 +555,8 @@ pub async fn toggle_link(
     let tx = client.transaction().await?;
     let live = tx
         .query_opt(
-            "SELECT 1 FROM meetings WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL \
-             FOR UPDATE",
+            "SELECT 1 FROM meetings WHERE id = $1 AND project_id IS NOT DISTINCT FROM $2 \
+             AND deleted_at IS NULL FOR UPDATE",
             &[&id, &project_id],
         )
         .await?
@@ -445,6 +571,14 @@ pub async fn toggle_link(
             &format!(
                 "INSERT INTO {table} (meeting_id, {col}) VALUES ($1, $2) ON CONFLICT DO NOTHING"
             ),
+            &[&id, &target],
+        )
+        .await?
+    } else if kind == LinkKind::Participants {
+        // The host cannot be uninvited.
+        tx.execute(
+            "DELETE FROM meeting_participants \
+             WHERE meeting_id = $1 AND user_id = $2 AND role <> 'host'",
             &[&id, &target],
         )
         .await?
@@ -475,14 +609,14 @@ pub async fn toggle_link(
 /// Soft-delete a meeting and its files. Returns `false` when nothing matched.
 pub async fn soft_delete(
     client: &mut deadpool_postgres::Client,
-    project_id: Uuid,
+    project_id: Option<Uuid>,
     id: Uuid,
 ) -> Result<bool, DbError> {
     let tx = client.transaction().await?;
     let n = tx
         .execute(
             "UPDATE meetings SET deleted_at = now(), modified_at = now() \
-             WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL",
+             WHERE id = $1 AND project_id IS NOT DISTINCT FROM $2 AND deleted_at IS NULL",
             &[&id, &project_id],
         )
         .await?;
@@ -536,6 +670,73 @@ pub async fn list_for_target(
                  ORDER BY m.meeting_date DESC, m.start_time DESC NULLS LAST, m.id"
             ),
             &[&project_id, &target],
+        )
+        .await?;
+    Ok(rows.iter().map(row_to_item).collect())
+}
+
+/// Which meetings a cross-project listing returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListScope {
+    /// Meetings the user is invited to (host and co-host included).
+    Invited,
+    /// Everything the user may see: invited ones, project meetings where his
+    /// role holds `meeting.view`, and — for a superadmin — every meeting.
+    Visible,
+}
+
+/// Project filter of a cross-project listing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectFilter {
+    Any,
+    /// Only meetings outside any project.
+    NoProject,
+    Project(Uuid),
+}
+
+/// Meetings across projects whose date falls in `[from, to]`, calendar order.
+pub async fn list_for_user(
+    client: &deadpool_postgres::Client,
+    user_id: Uuid,
+    is_superadmin: bool,
+    scope: ListScope,
+    project: ProjectFilter,
+    from: Date,
+    to: Date,
+) -> Result<Vec<MeetingListItem>, DbError> {
+    let visible = scope == ListScope::Visible;
+    let (no_project, project_id) = match project {
+        ProjectFilter::Any => (false, None),
+        ProjectFilter::NoProject => (true, None),
+        ProjectFilter::Project(id) => (false, Some(id)),
+    };
+    let rows = client
+        .query(
+            &format!(
+                "SELECT {LIST_COLS} FROM meetings m \
+                 LEFT JOIN projects pr ON pr.id = m.project_id \
+                 WHERE m.deleted_at IS NULL \
+                   AND m.meeting_date BETWEEN $3 AND $4 \
+                   AND (m.project_id IS NULL OR pr.deleted_at IS NULL) \
+                   AND (NOT $6::bool OR m.project_id IS NULL) \
+                   AND ($7::uuid IS NULL OR m.project_id = $7) \
+                   AND (EXISTS (SELECT 1 FROM meeting_participants p \
+                                WHERE p.meeting_id = m.id AND p.user_id = $1) \
+                        OR ($5::bool AND ($2::bool OR EXISTS ( \
+                            SELECT 1 FROM memberships ms JOIN roles r ON r.id = ms.role_id \
+                            WHERE ms.project_id = m.project_id AND ms.user_id = $1 \
+                              AND (r.is_admin OR r.permissions ? 'meeting.view'))))) \
+                 ORDER BY {LIST_ORDER}"
+            ),
+            &[
+                &user_id,
+                &is_superadmin,
+                &from,
+                &to,
+                &visible,
+                &no_project,
+                &project_id,
+            ],
         )
         .await?;
     Ok(rows.iter().map(row_to_item).collect())

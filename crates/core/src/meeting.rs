@@ -5,6 +5,36 @@ use time::{Date, OffsetDateTime, Time};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+/// A participant's role in a meeting. Stored in `meeting_participants.role`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeetingRole {
+    /// Owns the meeting: may edit, delete and moderate it. Exactly one.
+    Host,
+    /// Named by the host: may edit and moderate, not delete.
+    Cohost,
+    /// Invited.
+    Participant,
+}
+
+impl MeetingRole {
+    /// Parse the stored form.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "host" => Self::Host,
+            "cohost" => Self::Cohost,
+            "participant" => Self::Participant,
+            _ => return None,
+        })
+    }
+
+    /// Whether this role may edit the meeting.
+    #[must_use]
+    pub const fn can_modify(self) -> bool {
+        matches!(self, Self::Host | Self::Cohost)
+    }
+}
+
 /// What a file is to its meeting. Stored in `attachments.kind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArtifactKind {
@@ -50,7 +80,8 @@ impl ArtifactKind {
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct Meeting {
     pub id: Uuid,
-    pub project_id: Uuid,
+    /// The project, or null for a meeting outside any project.
+    pub project_id: Option<Uuid>,
     pub title: String,
     /// ISO `YYYY-MM-DD`.
     #[schema(value_type = String)]
@@ -75,7 +106,12 @@ pub struct Meeting {
     /// Full plain-text transcript. Empty when unset.
     pub transcript: String,
     pub created_by: Option<Uuid>,
+    /// Every invitee, the host and co-hosts included.
     pub participant_ids: Vec<Uuid>,
+    /// The host (also in `participant_ids`), or null if his account is gone.
+    pub host_id: Option<Uuid>,
+    /// Co-hosts (a subset of `participant_ids`).
+    pub cohost_ids: Vec<Uuid>,
     pub issue_ids: Vec<Uuid>,
     pub epic_ids: Vec<Uuid>,
     pub customer_ids: Vec<Uuid>,
@@ -91,7 +127,8 @@ pub struct Meeting {
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct MeetingListItem {
     pub id: Uuid,
-    pub project_id: Uuid,
+    /// The project, or null for a meeting outside any project.
+    pub project_id: Option<Uuid>,
     pub title: String,
     #[schema(value_type = String)]
     #[serde(with = "crate::serde_date::required")]
@@ -111,6 +148,7 @@ pub struct MeetingListItem {
     /// Number of files of any kind.
     pub file_count: i64,
     pub participant_ids: Vec<Uuid>,
+    pub host_id: Option<Uuid>,
 }
 
 /// How many meetings fall on one calendar day.

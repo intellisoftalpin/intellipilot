@@ -25,10 +25,18 @@ pub struct SearchScope<'a> {
 /// Rows the actor may read: superadmin, or a member whose role holds the view
 /// permission for that kind of row. Non-members of internal/public projects
 /// are excluded — they can see the project but not open its items, so a hit
-/// would be a title they cannot follow. Binds `$1` = actor, `$2` = superadmin.
+/// would be a title they cannot follow. A meeting is also readable by its
+/// invitees; one outside any project only by them (and superadmin).
+/// Binds `$1` = actor, `$2` = superadmin.
 const ACCESS: &str = "\
-    JOIN projects p ON p.id = s.project_id AND p.deleted_at IS NULL \
-    WHERE ($2::bool OR EXISTS ( \
+    LEFT JOIN projects p ON p.id = s.project_id \
+    WHERE (s.project_id IS NULL OR p.deleted_at IS NULL) \
+      AND (s.project_id IS NOT NULL OR s.entity_type = 'meeting') \
+      AND ($2::bool \
+        OR (s.entity_type = 'meeting' AND EXISTS ( \
+            SELECT 1 FROM meeting_participants mp \
+            WHERE mp.meeting_id = s.entity_id AND mp.user_id = $1)) \
+        OR EXISTS ( \
         SELECT 1 FROM memberships m JOIN roles r ON r.id = m.role_id \
         WHERE m.project_id = s.project_id AND m.user_id = $1 \
           AND (r.is_admin OR r.permissions ? CASE s.entity_type \

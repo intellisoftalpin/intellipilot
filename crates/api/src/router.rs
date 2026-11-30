@@ -18,7 +18,7 @@ use crate::{
     admin, attachments, auth, avatar, backlog, boards, branding, catalog, counts, customers,
     dashboard, docs, epic_cover, events, health, issue_relations, issues_io, me, me_favorites,
     me_token, meetings, mfa, milestones, my_work, oidc, openapi, passkeys, project_icon, projects,
-    releases, repositories, search, taxonomy, time_tracking, wiki,
+    releases, repositories, search, taxonomy, time_tracking, user_lookup, wiki,
 };
 
 /// Knowledge-base routes: the internal wiki and external documentation
@@ -102,6 +102,39 @@ fn meeting_routes(media_limit: usize) -> Router<AppState> {
         // Meetings seen from the linked work item
         .route("/api/v1/projects/{project_id}/issues/{id}/meetings", get(meetings::issue_meetings))
         .route("/api/v1/projects/{project_id}/epics/{id}/meetings", get(meetings::epic_meetings))
+        // Any meeting the caller may see, with or without a project (V031)
+        .route(
+            "/api/v1/meetings",
+            get(meetings::global_list).merge(post(meetings::global_create).layer(DefaultBodyLimit::max(TEXT_LIMIT))),
+        )
+        .route(
+            "/api/v1/meetings/{meeting_id}",
+            get(meetings::global_get)
+                .merge(patch(meetings::global_update).layer(DefaultBodyLimit::max(TEXT_LIMIT)))
+                .merge(delete(meetings::global_delete)),
+        )
+        .route(
+            "/api/v1/meetings/{meeting_id}/links/{kind}/{target_id}",
+            post(meetings::global_add_link).delete(meetings::global_remove_link),
+        )
+        .route(
+            "/api/v1/meetings/{meeting_id}/artifacts",
+            get(meetings::global_list_artifacts)
+                .merge(post(meetings::global_upload_artifact).layer(DefaultBodyLimit::max(media_limit))),
+        )
+        .route("/api/v1/meetings/{meeting_id}/artifacts/{attachment_id}", delete(meetings::global_delete_artifact))
+        .route("/api/v1/meetings/{meeting_id}/artifacts/{attachment_id}/url", get(meetings::global_artifact_url))
+        .route("/api/v1/meetings/{meeting_id}/artifacts/{attachment_id}/download", get(meetings::global_artifact_download))
+        .route(
+            "/api/v1/meetings/{meeting_id}/transcript/import",
+            post(meetings::global_import_transcript).layer(DefaultBodyLimit::max(TEXT_LIMIT)),
+        )
+        .route(
+            "/api/v1/meetings/{meeting_id}/summary/import",
+            post(meetings::global_import_summary).layer(DefaultBodyLimit::max(TEXT_LIMIT)),
+        )
+        // People to invite (and ids to names) for any signed-in user
+        .route("/api/v1/users/lookup", get(user_lookup::lookup))
 }
 
 #[allow(clippy::too_many_lines)] // a flat, readable route table

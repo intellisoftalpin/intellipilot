@@ -392,7 +392,9 @@ pub async fn upload(
     };
     store_and_record(
         &state,
-        &ctx,
+        Some(ctx.project.id),
+        ctx.actor_id,
+        &ctx.rid,
         received,
         &content_type,
         target_type,
@@ -403,9 +405,13 @@ pub async fn upload(
 }
 
 /// Adopt a received file and insert its attachment row; `201` with the row.
+/// `project_id` is `None` only for a meeting outside any project.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn store_and_record(
     state: &AppState,
-    ctx: &ProjectContext,
+    project_id: Option<Uuid>,
+    actor_id: Uuid,
+    rid: &str,
     received: Received,
     content_type: &str,
     target_type: &str,
@@ -418,20 +424,20 @@ pub(crate) async fn store_and_record(
     let sha = received.sha256.clone();
     let size = i64::try_from(received.size).unwrap_or(i64::MAX);
     let Ok(key) = adopt(storage, received, content_type).await else {
-        return internal(&ctx.rid);
+        return internal(rid);
     };
 
     let Ok(client) = auth.db.pool.get().await else {
-        return internal(&ctx.rid);
+        return internal(rid);
     };
     // On failure the object may already be shared with another row
     // (content-addressed), so it is left for GC rather than deleted here.
     adb::create(
         &client,
-        ctx.project.id,
+        project_id,
         target_type,
         target_id,
-        ctx.actor_id,
+        actor_id,
         &filename,
         content_type,
         size,
@@ -441,7 +447,7 @@ pub(crate) async fn store_and_record(
     )
     .await
     .map_or_else(
-        |_| internal(&ctx.rid),
+        |_| internal(rid),
         |att| (StatusCode::CREATED, axum::Json(att)).into_response(),
     )
 }
@@ -528,7 +534,7 @@ pub async fn sign_url(
     let Ok(client) = auth.db.pool.get().await else {
         return internal(&ctx.rid);
     };
-    let Ok(Some(att)) = adb::get(&client, ctx.project.id, id).await else {
+    let Ok(Some(att)) = adb::get(&client, Some(ctx.project.id), id).await else {
         return not_found(&ctx.rid);
     };
     // Permission depends on what the attachment is attached to.
@@ -541,18 +547,23 @@ pub async fn sign_url(
         None => return not_found(&ctx.rid),
     }
 
-    let ttl = if is_media(&att.content_type) {
-        MEDIA_DOWNLOAD_TTL_SECS
-    } else {
-        DOWNLOAD_TTL_SECS
-    };
-    let exp = (OffsetDateTime::now_utc() + TimeDuration::seconds(ttl)).unix_timestamp();
-    let sig = sign(&auth.attachments.signing_key, id, exp);
+    let (exp, sig) = sign_for(&state, id, &att.content_type);
     let url = format!(
         "/api/v1/projects/{}/attachments/{id}/download?exp={exp}&sig={sig}",
         ctx.project.id
     );
     axum::Json(json!({ "url": url, "expires_at": exp, "filename": att.filename })).into_response()
+}
+
+/// Expiry and signature for a download URL of attachment `id`.
+pub(crate) fn sign_for(state: &AppState, id: Uuid, content_type: &str) -> (i64, String) {
+    let ttl = if is_media(content_type) {
+        MEDIA_DOWNLOAD_TTL_SECS
+    } else {
+        DOWNLOAD_TTL_SECS
+    };
+    let exp = (OffsetDateTime::now_utc() + TimeDuration::seconds(ttl)).unix_timestamp();
+    (exp, sign(&state.auth().attachments.signing_key, id, exp))
 }
 
 #[derive(Debug, Deserialize)]
@@ -587,6 +598,22 @@ pub async fn download(
     else {
         return not_found(&rid);
     };
+    serve_signed(&state, &headers, Some(project_id), None, id, &q, &rid).await
+}
+
+/// Serve a signed download. The attachment must belong to `project_id`
+/// (`None` = no project) and, when `meeting_id` is given, hang off that
+/// meeting. Signature + expiry are the whole authorization.
+pub(crate) async fn serve_signed(
+    state: &AppState,
+    headers: &HeaderMap,
+    project_id: Option<Uuid>,
+    meeting_id: Option<Uuid>,
+    id: Uuid,
+    q: &DownloadParams,
+    rid: &str,
+) -> Response {
+    let rid = rid.to_owned();
     let auth = state.auth();
 
     // Signature + expiry authorize the download.
@@ -616,7 +643,9 @@ pub async fn download(
     let Ok(Some(att)) = adb::get(&client, project_id, id).await else {
         return not_found(&rid);
     };
-    if view_perm(&att.target_type).is_none() {
+    if view_perm(&att.target_type).is_none()
+        || meeting_id.is_some_and(|m| att.target_type != "meeting" || att.target_id != m)
+    {
         return not_found(&rid);
     }
 
@@ -771,7 +800,7 @@ pub async fn delete(
     // A meeting's files are part of the meeting: removing one is editing the
     // meeting, and must not be possible for someone who cannot even see it.
     let is_meeting_file = matches!(
-        adb::get(&client, ctx.project.id, id).await,
+        adb::get(&client, Some(ctx.project.id), id).await,
         Ok(Some(ref att)) if att.target_type == "meeting"
     );
     let needed = if is_meeting_file {
@@ -782,7 +811,7 @@ pub async fn delete(
     if let Err(r) = ctx.require(needed) {
         return r;
     }
-    match adb::soft_delete(&client, ctx.project.id, id).await {
+    match adb::soft_delete(&client, Some(ctx.project.id), id).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => not_found(&ctx.rid),
         Err(_) => internal(&ctx.rid),

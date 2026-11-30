@@ -8,7 +8,8 @@ use uuid::Uuid;
 pub struct SearchHit {
     pub entity_type: String,
     pub entity_id: Uuid,
-    pub project_id: Uuid,
+    /// Null only for a meeting outside any project.
+    pub project_id: Option<Uuid>,
     #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
     pub reference: Option<i64>,
     /// Rendered key for work items: `PS-1262` for issues, `PS-E-12` for epics.

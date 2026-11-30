@@ -52,6 +52,7 @@ pub mod search;
 pub mod state;
 pub mod taxonomy;
 pub mod time_tracking;
+pub mod user_lookup;
 pub mod wiki;
 
 pub use router::build_router;
