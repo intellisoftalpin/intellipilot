@@ -4,6 +4,42 @@ All notable changes to the IntelliPilot backend are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to Semantic Versioning.
 
+## [0.8.2] - 2026-12-01
+
+### Added
+- **Call recording** (V033) with LiveKit Egress, as a second add-on
+  `docker/compose.recording.yaml` (Egress v1.15.0 and Valkey 8.1.12).
+  - Superadmin switch `recording_enabled` in `/api/v1/admin/calls`; the
+    response also says whether the server has a recordings folder
+    (`recording_folder_configured`, `INTELLIPILOT_RECORDINGS_DIR`).
+  - `POST /api/v1/meetings/{id}/call/recording {action: start|stop}` for
+    host, co-hosts and superadmin; one recording per meeting at a time.
+    Meetings with `auto_record` start recording when the call goes live;
+    recording stops when the last person leaves.
+  - Egress renders the frontend's `/recording/` page (all audio mixed; the
+    shared screen, otherwise the logo and name) to a 1080p / 15 fps MP4 with
+    AAC audio. When Egress reports it complete, the file is moved into the
+    meeting's files as kind `recording`; failures are kept with their reason.
+  - The call state (`GET …/call`) carries `recording_available` and the
+    running `recording`.
+  - `INTELLIPILOT_RECORDING_TEMPLATE_URL` overrides the page Egress opens
+    (default: the public origin's `/recording/`).
+- **Guests can withdraw a lobby request**:
+  `DELETE /api/v1/guest/requests/{id}`; moderators in the call are told at
+  once.
+
+### Changed
+- Polling a guest's lobby request is no longer counted against the per-IP
+  limit for unauthenticated requests, so several guests behind one office
+  address can wait at the same time. Joining stays rate-limited.
+- A new call room (`room_started`) always checks for automatic recording,
+  even when a lost `room_finished` left the meeting marked live.
+
+### Fixed
+- The bundled nginx router (`docker/nginx-router.conf`) buffered the
+  personal event stream `/api/v1/me/events`, delaying ring notifications;
+  it now streams like the project change feed.
+
 ## [0.8.1] - 2026-11-30
 
 ### Added

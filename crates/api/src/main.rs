@@ -499,6 +499,15 @@ fn build_attachments(
         max_bytes,
         media_max_bytes,
         signing_key: Arc::new(signing_key),
+        recordings_dir: std::env::var("INTELLIPILOT_RECORDINGS_DIR")
+            .ok()
+            .map(|d| d.trim().to_owned())
+            .filter(|d| !d.is_empty())
+            .map(|d| Arc::new(std::path::PathBuf::from(d))),
+        recording_template_url: std::env::var("INTELLIPILOT_RECORDING_TEMPLATE_URL")
+            .ok()
+            .map(|u| u.trim().to_owned())
+            .filter(|u| !u.is_empty()),
     })
 }
 

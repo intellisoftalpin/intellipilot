@@ -26,6 +26,14 @@ pub struct AttachmentConfig {
     pub media_max_bytes: u64,
     /// HMAC key for signing short-lived download URLs.
     pub signing_key: Arc<[u8; 32]>,
+    /// Folder LiveKit Egress writes call recordings to, mounted at the same
+    /// path in both containers (`INTELLIPILOT_RECORDINGS_DIR`). `None`:
+    /// recording is unavailable.
+    pub recordings_dir: Option<Arc<PathBuf>>,
+    /// Page Egress renders a recording from
+    /// (`INTELLIPILOT_RECORDING_TEMPLATE_URL`); `None` = the public origin's
+    /// `/recording/`.
+    pub recording_template_url: Option<String>,
 }
 
 impl std::fmt::Debug for AttachmentConfig {
@@ -33,6 +41,7 @@ impl std::fmt::Debug for AttachmentConfig {
         f.debug_struct("AttachmentConfig")
             .field("max_bytes", &self.max_bytes)
             .field("media_max_bytes", &self.media_max_bytes)
+            .field("recordings_dir", &self.recordings_dir)
             .finish_non_exhaustive()
     }
 }

@@ -93,7 +93,7 @@ pub(crate) fn calls_disabled(rid: &str) -> Response {
     )
 }
 
-fn livekit_unavailable(rid: &str, e: &crate::livekit::LiveKitError) -> Response {
+pub(crate) fn livekit_unavailable(rid: &str, e: &crate::livekit::LiveKitError) -> Response {
     tracing::warn!(error = %e, "livekit request failed");
     problem(
         StatusCode::BAD_GATEWAY,
@@ -106,16 +106,16 @@ fn livekit_unavailable(rid: &str, e: &crate::livekit::LiveKitError) -> Response 
 
 /// Everything a call handler needs: the meeting scope, the caller's call
 /// rights and the configured server.
-struct CallCtx {
-    scope: Scope,
-    rights: CallRights,
-    lk: LiveKit,
-    room: String,
+pub(crate) struct CallCtx {
+    pub(crate) scope: Scope,
+    pub(crate) rights: CallRights,
+    pub(crate) lk: LiveKit,
+    pub(crate) room: String,
 }
 
 /// Load the call context of meeting `id`; 404 when the caller cannot see the
 /// meeting, 403 when he cannot join, 409 when calls are off.
-async fn call_ctx(
+pub(crate) async fn call_ctx(
     state: &AppState,
     user: &AuthUser,
     headers: &HeaderMap,
@@ -176,6 +176,10 @@ pub struct CallState {
     pub live_since: Option<OffsetDateTime>,
     pub can_moderate: bool,
     pub participants: Vec<CallParticipant>,
+    /// Recording is set up, so moderators may start one (V033).
+    pub recording_available: bool,
+    /// The running recording, or null.
+    pub recording: Option<crate::recordings::RecordingDto>,
 }
 
 /// Metadata Pilot puts on each participant (JSON in LiveKit's `metadata`).
@@ -225,6 +229,10 @@ pub async fn get_call(
         Ok(None) => return ctx.scope.deny(),
         Err(_) => return internal(rid),
     };
+    let recording_available = cdb::settings(&client)
+        .await
+        .is_ok_and(|s| crate::recordings::available(&state, &s));
+    let recording = crate::recordings::running(&client, id).await;
     let participants = match ctx.lk.list_participants(&ctx.room).await {
         Ok(list) => list
             .iter()
@@ -237,6 +245,8 @@ pub async fn get_call(
         live_since,
         can_moderate: ctx.rights.moderate,
         participants,
+        recording_available,
+        recording,
     })
     .into_response()
 }
@@ -781,6 +791,11 @@ pub async fn webhook(State(state): State<AppState>, headers: HeaderMap, body: By
     let Ok(event) = serde_json::from_slice::<WebhookEvent>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    if let Some(info) = event.egress_info.as_ref()
+        && event.event.starts_with("egress_")
+    {
+        return egress_event(&state, &event.event, info).await;
+    }
     let Some(meeting_id) = event
         .room
         .as_ref()
@@ -796,6 +811,10 @@ pub async fn webhook(State(state): State<AppState>, headers: HeaderMap, body: By
                 if changed {
                     announce(&state, &client, meeting_id, "meeting.live").await;
                 }
+                // Even when the meeting still looked live (a lost
+                // room_finished), a new room is a new call: record it when
+                // the meeting asks for that.
+                start_auto_record(&state, &lk, meeting_id);
                 Ok(())
             }
             Err(e) => Err(e),
@@ -814,7 +833,7 @@ pub async fn webhook(State(state): State<AppState>, headers: HeaderMap, body: By
                 // A participant joining also proves the room is live (the
                 // room_started event may have been lost).
                 match cdb::set_live(&client, meeting_id, true).await {
-                    Ok(true) => announce(&state, &client, meeting_id, "meeting.live").await,
+                    Ok(true) => went_live(&state, &client, &lk, meeting_id).await,
                     Ok(false) => {}
                     Err(e) => tracing::warn!(error = %e, "could not mark call live"),
                 }
@@ -837,7 +856,11 @@ pub async fn webhook(State(state): State<AppState>, headers: HeaderMap, body: By
             None => Ok(()),
         },
         "participant_left" => match event.participant.as_ref().filter(|p| p.is_person()) {
-            Some(p) => cdb::attendance_leave(&client, meeting_id, &p.identity, now).await,
+            Some(p) => {
+                let r = cdb::attendance_leave(&client, meeting_id, &p.identity, now).await;
+                crate::recordings::on_left(&state, &lk, meeting_id).await;
+                r
+            }
             None => Ok(()),
         },
         _ => Ok(()),
@@ -847,6 +870,40 @@ pub async fn webhook(State(state): State<AppState>, headers: HeaderMap, body: By
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     StatusCode::OK.into_response()
+}
+
+/// An `egress_*` event: a recording moved on.
+async fn egress_event(
+    state: &AppState,
+    event: &str,
+    info: &crate::livekit::EgressInfo,
+) -> Response {
+    match crate::recordings::on_egress(state, info).await {
+        Ok(()) => StatusCode::OK.into_response(),
+        Err(e) => {
+            tracing::warn!(error = %e, %event, "egress webhook not applied");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// A call went live: tell the invitees and start an automatic recording.
+async fn went_live(
+    state: &AppState,
+    client: &deadpool_postgres::Client,
+    lk: &LiveKit,
+    meeting_id: Uuid,
+) {
+    announce(state, client, meeting_id, "meeting.live").await;
+    start_auto_record(state, lk, meeting_id);
+}
+
+/// Start the meeting's automatic recording, if it has one, in the
+/// background: Egress joins the room, which takes a moment, and the webhook
+/// answers at once. A recording already running is left alone.
+fn start_auto_record(state: &AppState, lk: &LiveKit, meeting_id: Uuid) {
+    let (state, lk) = (state.clone(), lk.clone());
+    tokio::spawn(async move { crate::recordings::on_live(&state, &lk, meeting_id).await });
 }
 
 /// Tell a meeting's invitees on their personal streams that its call went
@@ -954,6 +1011,7 @@ pub fn spawn_ringer(state: AppState) {
 // ---------------------------------------------------------------------------
 
 /// Call settings as the admin UI sees them (the secret is never returned).
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Serialize, ToSchema)]
 pub struct CallSettingsResponse {
     pub enabled: bool,
@@ -963,11 +1021,16 @@ pub struct CallSettingsResponse {
     pub api_secret_set: bool,
     /// Calls are on and fully configured.
     pub usable: bool,
+    /// Recording is switched on (it also needs Egress).
+    pub recording_enabled: bool,
+    /// The deployment has a recordings folder
+    /// (`INTELLIPILOT_RECORDINGS_DIR`); without it recording cannot work.
+    pub recording_folder_configured: bool,
     #[serde(with = "time::serde::rfc3339")]
     pub updated_at: OffsetDateTime,
 }
 
-fn settings_response(s: &cdb::CallSettings) -> CallSettingsResponse {
+fn settings_response(state: &AppState, s: &cdb::CallSettings) -> CallSettingsResponse {
     CallSettingsResponse {
         enabled: s.enabled,
         server_url: s.server_url.clone(),
@@ -975,6 +1038,8 @@ fn settings_response(s: &cdb::CallSettings) -> CallSettingsResponse {
         api_key: s.api_key.clone(),
         api_secret_set: !s.api_secret.is_empty(),
         usable: s.usable(),
+        recording_enabled: s.recording_enabled,
+        recording_folder_configured: crate::recordings::folder_configured(state),
         updated_at: s.updated_at,
     }
 }
@@ -989,6 +1054,9 @@ pub struct UpdateCallSettingsRequest {
     pub api_key: String,
     #[serde(default)]
     pub api_secret: Option<String>,
+    /// Allow recording calls (needs LiveKit Egress); default off.
+    #[serde(default)]
+    pub recording_enabled: bool,
 }
 
 fn url_ok(u: &str, schemes: &[&str]) -> bool {
@@ -1035,7 +1103,7 @@ pub async fn get_settings(
     };
     cdb::settings(&client).await.map_or_else(
         |_| internal(&rid),
-        |s| Json(settings_response(&s)).into_response(),
+        |s| Json(settings_response(&state, &s)).into_response(),
     )
 }
 
@@ -1082,6 +1150,7 @@ pub async fn update_settings(
         api_url: req.api_url.trim(),
         api_key: req.api_key.trim(),
         api_secret: secret,
+        recording_enabled: req.recording_enabled,
     };
     match cdb::update_settings(&client, &upd, admin.user_id).await {
         Ok(s) => {
@@ -1091,10 +1160,14 @@ pub async fn update_settings(
                 "admin.call_settings.update",
                 None,
                 None,
-                &json!({ "enabled": s.enabled, "server_url": s.server_url }),
+                &json!({
+                    "enabled": s.enabled,
+                    "server_url": s.server_url,
+                    "recording_enabled": s.recording_enabled,
+                }),
             )
             .await;
-            Json(settings_response(&s)).into_response()
+            Json(settings_response(&state, &s)).into_response()
         }
         Err(_) => internal(&rid),
     }
@@ -1190,6 +1263,7 @@ mod tests {
             api_url: String::new(),
             api_key: "k".into(),
             api_secret: Some("s".into()),
+            recording_enabled: false,
         };
         assert!(check_settings(&req).is_ok());
         req.server_url = "ftp://x".into();

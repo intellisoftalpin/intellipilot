@@ -48,6 +48,7 @@ pub mod presence;
 pub mod problem;
 pub mod project_icon;
 pub mod projects;
+pub mod recordings;
 pub mod releases;
 pub mod repositories;
 pub mod router;

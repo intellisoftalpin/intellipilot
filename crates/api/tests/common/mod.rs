@@ -96,6 +96,10 @@ impl TestApp {
                 // Small enough that a test can cross it with a few MiB.
                 media_max_bytes: MEDIA_MAX_BYTES_FOR_TESTS,
                 signing_key: Arc::new([7u8; 32]),
+                // Recording file names are unique, and a finished one is
+                // moved into storage, so the shared temp dir will do.
+                recordings_dir: Some(Arc::new(std::env::temp_dir())),
+                recording_template_url: None,
             },
         };
         let docs = DocsConfig::new(

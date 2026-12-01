@@ -1,5 +1,6 @@
-//! Meeting calls (V032): the LiveKit server settings, each meeting's guest
-//! code and live state, call attendance and the in-call chat.
+//! Meeting calls (V032, V033): the LiveKit server settings, each meeting's
+//! guest code and live state, call attendance, the in-call chat and call
+//! recordings.
 
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -18,6 +19,9 @@ pub struct CallSettings {
     pub api_key: String,
     /// Write-only secret: the API layer never serializes it.
     pub api_secret: String,
+    /// Recording is switched on (V033); it also needs Egress and the shared
+    /// recordings folder.
+    pub recording_enabled: bool,
     pub updated_at: OffsetDateTime,
     pub updated_by: Option<Uuid>,
 }
@@ -41,6 +45,7 @@ pub struct CallSettingsUpdate<'a> {
     pub api_url: &'a str,
     pub api_key: &'a str,
     pub api_secret: Option<&'a str>,
+    pub recording_enabled: bool,
 }
 
 fn row_to_settings(r: &tokio_postgres::Row) -> CallSettings {
@@ -50,6 +55,7 @@ fn row_to_settings(r: &tokio_postgres::Row) -> CallSettings {
         api_url: r.get("api_url"),
         api_key: r.get("api_key"),
         api_secret: r.get("api_secret"),
+        recording_enabled: r.get("recording_enabled"),
         updated_at: r.get("updated_at"),
         updated_by: r.get("updated_by"),
     }
@@ -59,8 +65,8 @@ fn row_to_settings(r: &tokio_postgres::Row) -> CallSettings {
 pub async fn settings(client: &deadpool_postgres::Client) -> Result<CallSettings, DbError> {
     let row = client
         .query_one(
-            "SELECT enabled, server_url, api_url, api_key, api_secret, updated_at, updated_by \
-             FROM call_settings WHERE id = 1",
+            "SELECT enabled, server_url, api_url, api_key, api_secret, recording_enabled, \
+               updated_at, updated_by FROM call_settings WHERE id = 1",
             &[],
         )
         .await?;
@@ -77,9 +83,10 @@ pub async fn update_settings(
         .query_one(
             "UPDATE call_settings SET enabled = $1, server_url = $2, api_url = $3, \
                api_key = $4, api_secret = COALESCE($5, api_secret), \
-               updated_at = now(), updated_by = $6 \
+               recording_enabled = $7, updated_at = now(), updated_by = $6 \
              WHERE id = 1 \
-             RETURNING enabled, server_url, api_url, api_key, api_secret, updated_at, updated_by",
+             RETURNING enabled, server_url, api_url, api_key, api_secret, recording_enabled, \
+               updated_at, updated_by",
             &[
                 &upd.enabled,
                 &upd.server_url,
@@ -87,6 +94,7 @@ pub async fn update_settings(
                 &upd.api_key,
                 &upd.api_secret,
                 &by,
+                &upd.recording_enabled,
             ],
         )
         .await?;
@@ -410,4 +418,161 @@ pub async fn invitees(
         )
         .await?;
     Ok(rows.iter().map(|r| r.get("user_id")).collect())
+}
+
+// ---------------------------------------------------------------------------
+// recordings (V033)
+// ---------------------------------------------------------------------------
+
+/// A call recording.
+#[derive(Debug, Clone)]
+pub struct Recording {
+    pub id: Uuid,
+    pub meeting_id: Uuid,
+    pub egress_id: Option<String>,
+    /// `starting`, `active`, `ending`, `complete` or `failed`.
+    pub status: String,
+    pub started_by: Option<Uuid>,
+    pub started_at: OffsetDateTime,
+    pub ended_at: Option<OffsetDateTime>,
+    pub attachment_id: Option<Uuid>,
+    pub error: String,
+}
+
+const REC_COLS: &str = "id, meeting_id, egress_id, status, started_by, started_at, ended_at, \
+                        attachment_id, error";
+
+fn row_to_recording(r: &tokio_postgres::Row) -> Recording {
+    Recording {
+        id: r.get("id"),
+        meeting_id: r.get("meeting_id"),
+        egress_id: r.get("egress_id"),
+        status: r.get("status"),
+        started_by: r.get("started_by"),
+        started_at: r.get("started_at"),
+        ended_at: r.get("ended_at"),
+        attachment_id: r.get("attachment_id"),
+        error: r.get("error"),
+    }
+}
+
+/// Claim the meeting's recording slot. `None` when a recording is already
+/// running (at most one per meeting).
+pub async fn recording_claim(
+    client: &deadpool_postgres::Client,
+    meeting_id: Uuid,
+    started_by: Option<Uuid>,
+) -> Result<Option<Recording>, DbError> {
+    let row = client
+        .query_opt(
+            &format!(
+                "INSERT INTO meeting_recordings (meeting_id, started_by) VALUES ($1, $2) \
+                 ON CONFLICT (meeting_id) WHERE status IN ('starting', 'active', 'ending') \
+                 DO NOTHING RETURNING {REC_COLS}"
+            ),
+            &[&meeting_id, &started_by],
+        )
+        .await?;
+    Ok(row.as_ref().map(row_to_recording))
+}
+
+/// Attach Egress' id to a claimed recording.
+pub async fn recording_set_egress(
+    client: &deadpool_postgres::Client,
+    id: Uuid,
+    egress_id: &str,
+) -> Result<(), DbError> {
+    client
+        .execute(
+            "UPDATE meeting_recordings SET egress_id = $2 WHERE id = $1",
+            &[&id, &egress_id],
+        )
+        .await?;
+    Ok(())
+}
+
+/// The meeting's running recording, if any.
+pub async fn recording_running(
+    client: &deadpool_postgres::Client,
+    meeting_id: Uuid,
+) -> Result<Option<Recording>, DbError> {
+    let row = client
+        .query_opt(
+            &format!(
+                "SELECT {REC_COLS} FROM meeting_recordings WHERE meeting_id = $1 \
+                   AND status IN ('starting', 'active', 'ending')"
+            ),
+            &[&meeting_id],
+        )
+        .await?;
+    Ok(row.as_ref().map(row_to_recording))
+}
+
+/// A recording by Egress id.
+pub async fn recording_by_egress(
+    client: &deadpool_postgres::Client,
+    egress_id: &str,
+) -> Result<Option<Recording>, DbError> {
+    let row = client
+        .query_opt(
+            &format!("SELECT {REC_COLS} FROM meeting_recordings WHERE egress_id = $1"),
+            &[&egress_id],
+        )
+        .await?;
+    Ok(row.as_ref().map(row_to_recording))
+}
+
+/// Move a recording forward to `status`; returns whether the row changed.
+///
+/// `active`, `ending`, `complete` or `failed`. A recording never goes back,
+/// so late or repeated events are ignored. Finished states set `ended_at`.
+pub async fn recording_set_status(
+    client: &deadpool_postgres::Client,
+    id: Uuid,
+    status: &str,
+    error: &str,
+) -> Result<bool, DbError> {
+    let n = client
+        .execute(
+            "UPDATE meeting_recordings SET status = $2, error = $3, \
+               ended_at = CASE WHEN $2 IN ('complete', 'failed') THEN now() ELSE ended_at END \
+             WHERE id = $1 AND status NOT IN ('complete', 'failed') \
+               AND array_position(ARRAY['starting', 'active', 'ending', 'complete', 'failed'], \
+                     status::text) \
+                 < array_position(ARRAY['starting', 'active', 'ending', 'complete', 'failed'], \
+                     $2::text)",
+            &[&id, &status, &error],
+        )
+        .await?;
+    Ok(n > 0)
+}
+
+/// Record the meeting file a finished recording became.
+pub async fn recording_set_attachment(
+    client: &deadpool_postgres::Client,
+    id: Uuid,
+    attachment_id: Uuid,
+) -> Result<(), DbError> {
+    client
+        .execute(
+            "UPDATE meeting_recordings SET attachment_id = $2 WHERE id = $1",
+            &[&id, &attachment_id],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Note why a finished recording is not among the meeting's files.
+pub async fn recording_set_error(
+    client: &deadpool_postgres::Client,
+    id: Uuid,
+    error: &str,
+) -> Result<(), DbError> {
+    client
+        .execute(
+            "UPDATE meeting_recordings SET error = $2 WHERE id = $1",
+            &[&id, &error],
+        )
+        .await?;
+    Ok(())
 }

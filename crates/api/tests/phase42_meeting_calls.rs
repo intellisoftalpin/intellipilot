@@ -23,8 +23,12 @@
 //!   rejected.
 //! * Guest codes: visible to moderators only, regenerable.
 //!
-//! LiveKit is replaced by a small mock of its room service that records
-//! every call.
+//! * Recording (V033): moderators start and stop it, `auto_record` starts
+//!   it when the call goes live, it stops when the call empties, and the
+//!   finished file becomes a `recording` file on the meeting.
+//!
+//! LiveKit is replaced by a small mock of its room and Egress services that
+//! records every call.
 
 mod common;
 
@@ -91,6 +95,22 @@ async fn mock_livekit(participants: Value) -> (String, Calls) {
                     } else {
                         Json(json!({}))
                     }
+                },
+            ),
+        )
+        .route(
+            "/twirp/livekit.Egress/{method}",
+            post(
+                |State((calls, _)): State<(Calls, Arc<Value>)>,
+                 Path(method): Path<String>,
+                 Json(body): Json<Value>| async move {
+                    let id = {
+                        let mut calls = calls.lock().unwrap();
+                        let id = format!("EG_{}", calls.len());
+                        calls.push((method, body));
+                        id
+                    };
+                    Json(json!({ "egress_id": id, "status": "EGRESS_STARTING" }))
                 },
             ),
         )
@@ -781,6 +801,44 @@ async fn guests_join_by_code_through_the_lobby_or_directly() {
         .await;
     assert_eq!(r.json["status"], "rejected");
     assert!(r.json["join"].is_null());
+    // Withdrawing a decided request changes nothing.
+    let rex_url = format!("/api/v1/guest/requests/{rex}");
+    assert_eq!(app.send(anon("DELETE", &rex_url, None)).await.status, 204);
+    assert_eq!(
+        app.send(anon("GET", &rex_url, None)).await.json["status"],
+        "rejected"
+    );
+
+    // A waiting guest who gives up leaves the lobby at once.
+    let r = app
+        .send(anon(
+            "POST",
+            "/api/v1/guest/join",
+            Some(&join_body("Quinn")),
+        ))
+        .await;
+    let quinn = format!(
+        "/api/v1/guest/requests/{}",
+        r.json["request_id"].as_str().unwrap()
+    );
+    assert_eq!(app.send(anon("DELETE", &quinn, None)).await.status, 204);
+    assert_eq!(app.send(anon("GET", &quinn, None)).await.status, 404);
+    assert_eq!(app.send(anon("DELETE", &quinn, None)).await.status, 404);
+    let r = app
+        .send(get_with_bearer(
+            &format!("/api/v1/meetings/{id}/call/lobby"),
+            &host.token,
+        ))
+        .await;
+    assert!(
+        r.json["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|q| q["name"] != "Quinn"),
+        "{:?}",
+        r.json
+    );
 
     // Direct mode: in at once.
     let r = app
@@ -921,4 +979,229 @@ async fn invitees_are_rung_once_at_the_start() {
     let finished = json!({ "event": "room_finished", "room": { "name": due } });
     assert_eq!(webhook(&app, &finished, SECRET).await, 200);
     assert_eq!(next_event(&mut bob_rx).unwrap()["event"], "meeting.ended");
+}
+
+/// Wait (up to ~5 s) for `cond` to hold.
+async fn eventually<F, Fut>(mut cond: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    for _ in 0..100 {
+        if cond().await {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn recordings_start_stop_and_become_meeting_files() {
+    require_db!();
+    let app = TestApp::spawn().await;
+    let host = person(&app, "host@example.com", "host").await;
+    let bob = person(&app, "bob@example.com", "bob").await;
+    let sa = person(&app, "sa@example.com", "superadmin").await;
+    promote_to_superadmin(&app, "sa@example.com").await;
+    let id = meeting(&app, &host, &[&bob], &[]).await;
+    let (url, calls) = mock_livekit(json!([])).await;
+    configure_calls(&app, &sa, &url).await;
+    let rec_url = format!("/api/v1/meetings/{id}/call/recording");
+    let start = json!({ "action": "start" });
+
+    // Off until a superadmin switches it on.
+    let r = app
+        .send(post_json_bearer(&rec_url, &host.token, &start))
+        .await;
+    assert_eq!(r.status, 409);
+    assert_eq!(r.json["code"], "recording_unavailable");
+    let settings = |on: bool| {
+        json!({
+            "enabled": true, "server_url": "wss://rtc.example.com", "api_url": url,
+            "api_key": KEY, "recording_enabled": on,
+        })
+    };
+    let r = app
+        .send(req(
+            "PUT",
+            "/api/v1/admin/calls",
+            Some(&sa.token),
+            &[],
+            Some(&settings(true)),
+        ))
+        .await;
+    assert_eq!(r.status, 200, "{:?}", r.json);
+    assert_eq!(r.json["recording_enabled"], true);
+    assert_eq!(r.json["recording_folder_configured"], true);
+
+    // Participants cannot record; the host can, once at a time.
+    let r = app
+        .send(post_json_bearer(&rec_url, &bob.token, &start))
+        .await;
+    assert_eq!(r.status, 403);
+    let r = app
+        .send(post_json_bearer(&rec_url, &host.token, &start))
+        .await;
+    assert_eq!(r.status, 201, "{:?}", r.json);
+    assert_eq!(r.json["status"], "starting");
+    assert_eq!(r.json["started_by"], host.id.as_str());
+    let r2 = app
+        .send(post_json_bearer(&rec_url, &host.token, &start))
+        .await;
+    assert_eq!(r2.json["code"], "recording_running");
+    let egress = last_call(&calls, "StartRoomCompositeEgress");
+    assert_eq!(egress["room_name"], id.as_str());
+    assert_eq!(egress["custom_base_url"], "http://localhost/recording/");
+    let path = egress["file_outputs"][0]["filepath"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(egress["file_outputs"][0]["disable_manifest"], true);
+    assert_eq!(egress["advanced"]["framerate"], 15);
+    assert!(
+        std::path::Path::new(&path)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+            && path.contains(&id),
+        "{path}"
+    );
+
+    // Everyone in the call sees it.
+    let r = app
+        .send(get_with_bearer(
+            &format!("/api/v1/meetings/{id}/call"),
+            &bob.token,
+        ))
+        .await;
+    assert_eq!(r.json["recording_available"], true);
+    assert_eq!(r.json["recording"]["status"], "starting");
+
+    // Egress reports progress, then the finished file (written to the
+    // shared folder), which becomes a meeting file.
+    let info = |status: &str| {
+        json!({
+            "event": "egress_updated",
+            "egressInfo": { "egressId": "EG_0", "roomName": id, "status": status },
+        })
+    };
+    assert_eq!(webhook(&app, &info("EGRESS_ACTIVE"), SECRET).await, 200);
+    std::fs::write(&path, b"\x00\x00\x00\x18ftypmp42 fake recording").unwrap();
+    let mut ended = info("EGRESS_COMPLETE");
+    ended["event"] = json!("egress_ended");
+    assert_eq!(webhook(&app, &ended, SECRET).await, 200);
+    let detail = format!("/api/v1/meetings/{id}");
+    let saved = eventually(|| async {
+        let r = app.send(get_with_bearer(&detail, &bob.token)).await;
+        r.json["artifacts"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|f| f["kind"] == "recording"))
+    })
+    .await;
+    assert!(saved, "the recording never became a meeting file");
+    let r = app.send(get_with_bearer(&detail, &bob.token)).await;
+    let file = r.json["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["kind"] == "recording")
+        .unwrap()
+        .clone();
+    assert!(file["filename"].as_str().unwrap().starts_with("recording-"));
+    assert_eq!(file["content_type"], "video/mp4");
+    assert!(!std::path::Path::new(&path).exists(), "the source is moved");
+    // A repeated event changes nothing.
+    assert_eq!(webhook(&app, &ended, SECRET).await, 200);
+    let r = app
+        .send(get_with_bearer(
+            &format!("/api/v1/meetings/{id}/call"),
+            &bob.token,
+        ))
+        .await;
+    assert!(r.json["recording"].is_null(), "{:?}", r.json);
+    // Nothing to stop now.
+    let stop = json!({ "action": "stop" });
+    assert_eq!(
+        app.send(post_json_bearer(&rec_url, &host.token, &stop))
+            .await
+            .status,
+        204
+    );
+
+    // A meeting that records itself: starts when the call goes live, stops
+    // when the last person leaves.
+    let auto = meeting(&app, &host, &[&bob], &[]).await;
+    let (_, etag) = {
+        let r = app
+            .send(get_with_bearer(
+                &format!("/api/v1/meetings/{auto}"),
+                &host.token,
+            ))
+            .await;
+        (r.json.clone(), r.header("etag").unwrap().to_owned())
+    };
+    let r = app
+        .send(req(
+            "PATCH",
+            &format!("/api/v1/meetings/{auto}"),
+            Some(&host.token),
+            &[("if-match", &etag)],
+            Some(&json!({ "auto_record": true })),
+        ))
+        .await;
+    assert_eq!(r.status, 200, "{:?}", r.json);
+    let started = json!({ "event": "room_started", "room": { "name": auto } });
+    assert_eq!(webhook(&app, &started, SECRET).await, 200);
+    let calls2 = calls.clone();
+    let auto2 = auto.clone();
+    assert!(
+        eventually(|| {
+            let calls = calls2.clone();
+            let auto = auto2.clone();
+            async move {
+                calls.lock().unwrap().iter().any(|(m, b)| {
+                    m == "StartRoomCompositeEgress" && b["room_name"] == auto.as_str()
+                })
+            }
+        })
+        .await,
+        "automatic recording did not start"
+    );
+    let r = app
+        .send(get_with_bearer(
+            &format!("/api/v1/meetings/{auto}/call"),
+            &host.token,
+        ))
+        .await;
+    assert!(r.json["recording"]["started_by"].is_null(), "{:?}", r.json);
+    let meta = json!({ "user_id": bob.id, "role": "participant" }).to_string();
+    let left = json!({
+        "event": "participant_left", "room": { "name": auto },
+        "participant": { "identity": bob.id, "name": "Bob", "metadata": meta }
+    });
+    assert_eq!(webhook(&app, &left, SECRET).await, 200);
+    assert!(methods(&calls).contains(&"StopEgress".to_owned()));
+    let r = app
+        .send(get_with_bearer(
+            &format!("/api/v1/meetings/{auto}/call"),
+            &host.token,
+        ))
+        .await;
+    assert_eq!(r.json["recording"]["status"], "ending", "{:?}", r.json);
+
+    // Switched off again: no new recordings.
+    let r = app
+        .send(req(
+            "PUT",
+            "/api/v1/admin/calls",
+            Some(&sa.token),
+            &[],
+            Some(&settings(false)),
+        ))
+        .await;
+    assert_eq!(r.status, 200);
+    let r = app
+        .send(post_json_bearer(&rec_url, &host.token, &start))
+        .await;
+    assert_eq!(r.json["code"], "recording_unavailable");
 }

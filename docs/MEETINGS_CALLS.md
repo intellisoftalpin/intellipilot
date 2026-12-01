@@ -4,9 +4,10 @@ Plan for adding live calls (10–20 participants) to IntelliPilot's existing
 project meetings. Status: **phase 1 done** (global meetings, meetings without a
 project, calendar redesign; 0.8.0); **phases 2 and 3 done** (calls backend
 and call UI; 0.8.1); phase 0 folded into them (verified against a real
-LiveKit server and in browsers). The backend of phases 4–6 (guests,
-recurrence, ringing) ships in 0.8.1 too; their screens, recording (7) and
-hardening (8) follow in patch releases.
+LiveKit server and in browsers); **phases 4–7 done** (guests, calendar views
+and recurrence, ringing, recording with a real LiveKit Egress; 0.8.2).
+Phase 8 (hardening) in progress: the 20-participant load test is still
+open.
 
 Also lifts meetings out of projects: a top-level Meetings menu, and meetings
 whose project is optional.
@@ -124,7 +125,7 @@ A small Pilot-served template page, rendered by LiveKit Egress
 (RoomComposite with a custom layout): all audio mixed; the active screen share
 full-frame, otherwise the logo and company name from the branding settings.
 No camera tracks are decoded, so it is far lighter than a grid recording.
-Output MP4 at 1080p, low frame rate (≈5–10 fps) to keep text sharp and files
+Output MP4 at 1080p, low frame rate (15 fps; lower makes Egress fail) to keep text sharp and files
 small; plays in the existing recording player. A visible "recording" indicator
 is shown to everyone in the call.
 
@@ -179,7 +180,20 @@ is shown to everyone in the call.
   `http://api:8080/api/v1/livekit/webhook`). Then **Admin → Calls** in Pilot:
   server URL `wss://$LIVEKIT_DOMAIN`, API URL `http://livekit:7880`, the same
   key and secret, "Test connection", enable.
-- Recording (phase 7) adds `livekit-egress` and `valkey` to the add-on.
+- **Recording** is a second add-on, `docker/compose.recording.yaml`, layered
+  on top of the LiveKit one (`… -f docker/compose.livekit.yaml -f
+  docker/compose.recording.yaml …`). It adds LiveKit **Egress** (v1.15.0) and
+  **Valkey** (8.1, in memory only), which LiveKit and Egress coordinate
+  through (`REDIS_HOST` on the LiveKit server). Egress' headless Chrome opens
+  the frontend's `/recording/` page at the public origin, which connects to
+  `wss://$LIVEKIT_DOMAIN`, so the host must reach its own domains; set
+  `INTELLIPILOT_RECORDING_TEMPLATE_URL` when it cannot. Egress writes MP4
+  files into the shared `intellipilot_recordings` volume
+  (`INTELLIPILOT_RECORDINGS_DIR=/recordings` in the API); Pilot moves each
+  finished file into the meeting's files (kind `recording`). Then **Admin →
+  Calls → Recording** on. A host or co-host starts and stops recording in the
+  call; meetings with "record automatically" start when the call goes live;
+  recording stops when the last person leaves.
 - Sizing (20 people): LiveKit ≈ 2–4 vCPU; each active recording ≈ 2 vCPU;
   roughly 0.5–1 GB storage per recorded hour.
 
@@ -223,3 +237,12 @@ cycle.
   interacted with; the browser notification still appears.
 - **No calls or ringing on mobile in the MVP.** The push relay and mobile
   call support come in the next stage without changing the rest of the design.
+- **Guests are anonymous.** A guest removed from the call can ask to join
+  again with the same link (in a `direct` meeting they are back at once);
+  regenerating the guest code locks the old link out for everyone. The lobby
+  lives in the API's memory, so waiting requests are lost on a restart and a
+  multi-instance deployment needs sticky routing for `/api/v1/guest/`.
+- **Recording runs at the public addresses** by default (see Deployment); a
+  host that cannot reach its own domains needs
+  `INTELLIPILOT_RECORDING_TEMPLATE_URL`. A recording that Egress could not
+  finish is marked `failed` and leaves no meeting file.

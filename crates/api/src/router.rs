@@ -18,8 +18,8 @@ use crate::{
     admin, attachments, auth, avatar, backlog, boards, branding, calls, catalog, counts, customers,
     dashboard, docs, epic_cover, events, guests, health, issue_relations, issues_io, me,
     me_favorites, me_token, meetings, mfa, milestones, my_work, oidc, openapi, passkeys,
-    project_icon, projects, releases, repositories, search, taxonomy, time_tracking, user_lookup,
-    wiki,
+    project_icon, projects, recordings, releases, repositories, search, taxonomy, time_tracking,
+    user_lookup, wiki,
 };
 
 /// Knowledge-base routes: the internal wiki and external documentation
@@ -146,6 +146,10 @@ fn meeting_routes(media_limit: usize) -> Router<AppState> {
         )
         .route("/api/v1/meetings/{meeting_id}/guest-code", post(calls::regenerate_guest_code))
         .route(
+            "/api/v1/meetings/{meeting_id}/call/recording",
+            post(recordings::record),
+        )
+        .route(
             "/api/v1/admin/calls",
             get(calls::get_settings).put(calls::update_settings),
         )
@@ -157,10 +161,9 @@ fn meeting_routes(media_limit: usize) -> Router<AppState> {
             post(guests::decide),
         )
         // ... and guests themselves, without an account (rate-limited as
-        // unauthenticated requests).
+        // unauthenticated requests; polling a lobby request is not, below).
         .route("/api/v1/guest/meetings/{code}", get(guests::meeting_info))
         .route("/api/v1/guest/join", post(guests::join))
-        .route("/api/v1/guest/requests/{request_id}", get(guests::poll))
         .route(
             "/api/v1/guest/chat",
             get(guests::list_chat).post(guests::send_chat),
@@ -792,6 +795,14 @@ pub fn build_router(state: AppState) -> Router {
         router = router.route(
             "/api/v1/livekit/webhook",
             post(calls::webhook).layer(axum::extract::DefaultBodyLimit::max(1024 * 1024)),
+        );
+        // A waiting guest polls every few seconds; several guests behind one
+        // office address would exhaust the per-IP budget for unauthenticated
+        // requests. The request id is a random UUID only that guest knows,
+        // and an unknown one is answered from memory, so this stays cheap.
+        router = router.route(
+            "/api/v1/guest/requests/{request_id}",
+            get(guests::poll).delete(guests::cancel),
         );
     }
 

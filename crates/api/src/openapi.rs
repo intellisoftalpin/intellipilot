@@ -18,7 +18,7 @@ use crate::problem::{FieldErrorView, Problem};
 #[openapi(
     info(
         title = "IntelliPilot API",
-        version = "0.8.1",
+        version = "0.8.2",
         description = "Lightweight project management API.",
         contact(
             name = "IntelliSoftAlpin eG",
@@ -191,10 +191,12 @@ use crate::problem::{FieldErrorView, Problem};
         crate::guests::meeting_info,
         crate::guests::join,
         crate::guests::poll,
+        crate::guests::cancel,
         crate::guests::list_chat,
         crate::guests::send_chat,
         crate::guests::list_lobby,
         crate::guests::decide,
+        crate::recordings::record,
     ),
     components(schemas(
         LiveResponse,
@@ -439,6 +441,9 @@ use crate::problem::{FieldErrorView, Problem};
         crate::guests::LobbyRequestDto,
         crate::guests::LobbyResponse,
         crate::guests::LobbyDecision,
+        crate::recordings::RecordingDto,
+        crate::recordings::RecordingAction,
+        crate::recordings::RecordingRequest,
         intellipilot_core::user::UserLookup,
     ))
 )]

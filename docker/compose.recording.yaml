@@ -1,0 +1,88 @@
+# Call recording (LiveKit Egress) — an add-on on top of compose.livekit.yaml.
+# Without it calls work as before, only the record button stays hidden.
+#
+# Usage (with the full stack):
+#   docker compose -f docker/compose.full.yaml -f docker/compose.livekit.yaml \
+#     -f docker/compose.recording.yaml --env-file docker/.env up -d
+#
+# Then in Pilot, Admin → Calls: switch "Recording" on.
+#
+# How it fits together:
+#   * LiveKit hands recording jobs to Egress through Valkey (a Redis-compatible
+#     store, kept in memory only).
+#   * Egress runs a headless Chrome that opens Pilot's recording page,
+#     https://$DOMAIN/recording/, which connects to wss://$LIVEKIT_DOMAIN. Both
+#     are the public addresses, so this host must reach its own domains (the
+#     usual case). Behind your own proxy, point INTELLIPILOT_RECORDING_TEMPLATE_URL
+#     at any URL that serves the frontend's /recording/ page and Pilot's /api.
+#   * Egress writes each MP4 into the shared `intellipilot_recordings` volume
+#     (/recordings in both containers); Pilot moves the finished file into
+#     the meeting's files.
+#
+# Sizing: each running recording takes about 1–2 vCPU and 1 GB of memory
+# while it runs; files are roughly 0.5–1 GB per hour.
+
+services:
+  livekit:
+    environment:
+      # LiveKit talks to Egress through Valkey.
+      REDIS_HOST: valkey:6379
+    depends_on:
+      - valkey
+
+  valkey:
+    image: valkey/valkey:8.1.12-alpine
+    restart: unless-stopped
+    # Job coordination only: nothing worth persisting.
+    command: ["valkey-server", "--save", "", "--appendonly", "no"]
+    networks: [edge]
+
+  # Egress (user `egress`) writes the files, Pilot (user `nonroot`) reads and
+  # removes them: the shared folder is made writable for both, once.
+  recordings-init:
+    image: valkey/valkey:8.1.12-alpine
+    user: "0:0"
+    command: ["sh", "-c", "chmod 0777 /recordings"]
+    volumes:
+      - intellipilot_recordings:/recordings
+    restart: "no"
+    network_mode: none
+
+  egress:
+    image: livekit/egress:v1.15.0
+    restart: unless-stopped
+    depends_on:
+      valkey:
+        condition: service_started
+      recordings-init:
+        condition: service_completed_successfully
+    environment:
+      EGRESS_CONFIG_BODY: |
+        api_key: "${LIVEKIT_API_KEY:?set LIVEKIT_API_KEY in .env}"
+        api_secret: "${LIVEKIT_API_SECRET:?set LIVEKIT_API_SECRET in .env}"
+        ws_url: wss://${LIVEKIT_DOMAIN:?set LIVEKIT_DOMAIN in .env}
+        redis:
+          address: valkey:6379
+        logging:
+          level: info
+        # Pilot's layout never decodes camera video, so a recording costs
+        # far less than Egress' default estimate of 3 CPUs; with the default
+        # a small server would refuse to record at all.
+        cpu_cost:
+          room_composite_cpu_cost: ${EGRESS_ROOM_COMPOSITE_CPU_COST:-1.5}
+    volumes:
+      - intellipilot_recordings:/recordings
+    networks: [edge]
+
+  api:
+    environment:
+      INTELLIPILOT_RECORDINGS_DIR: /recordings
+      INTELLIPILOT_RECORDING_TEMPLATE_URL: ${INTELLIPILOT_RECORDING_TEMPLATE_URL:-}
+    volumes:
+      - intellipilot_recordings:/recordings
+    depends_on:
+      recordings-init:
+        condition: service_completed_successfully
+
+volumes:
+  intellipilot_recordings:

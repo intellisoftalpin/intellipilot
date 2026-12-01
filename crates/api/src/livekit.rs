@@ -294,6 +294,71 @@ impl LiveKit {
         }
     }
 
+    /// Start recording `room` with LiveKit Egress: a room composite rendered
+    /// by the page at `template_url` (Egress adds `url` and `token`), written
+    /// as MP4 to `filepath` on Egress' side. 1080p at 15 fps keeps shared
+    /// screens sharp and files small (below ~15 fps the encoder's look-ahead
+    /// outgrows Egress' 3 s muxing latency and the recording fails); AAC
+    /// audio plays everywhere. Returns the egress id.
+    pub async fn start_recording(
+        &self,
+        room: &str,
+        template_url: &str,
+        filepath: &str,
+    ) -> Result<String, LiveKitError> {
+        let info = self
+            .twirp(
+                "Egress",
+                "StartRoomCompositeEgress",
+                Some(room),
+                &json!({
+                    "room_name": room,
+                    "layout": "pilot",
+                    "custom_base_url": template_url,
+                    // No manifest: Pilot keeps its own record of each recording.
+                    "file_outputs": [{
+                        "file_type": "MP4",
+                        "filepath": filepath,
+                        "disable_manifest": true,
+                    }],
+                    "advanced": {
+                        "width": 1920,
+                        "height": 1080,
+                        "framerate": 15,
+                        "video_codec": "H264_MAIN",
+                        "video_bitrate": 1500,
+                        "audio_codec": "AAC",
+                        "audio_bitrate": 128,
+                    },
+                }),
+            )
+            .await?;
+        serde_json::from_value::<EgressInfo>(info)
+            .ok()
+            .map(|i| i.egress_id)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| LiveKitError::Decode("no egress id".into()))
+    }
+
+    /// Stop a recording. Stopping one that already ended is not an error.
+    pub async fn stop_egress(&self, egress_id: &str) -> Result<(), LiveKitError> {
+        match self
+            .twirp(
+                "Egress",
+                "StopEgress",
+                None,
+                &json!({ "egress_id": egress_id }),
+            )
+            .await
+        {
+            Ok(_)
+            | Err(LiveKitError::Status {
+                status: 404 | 412, ..
+            }) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Check the server answers and accepts our credentials.
     pub async fn ping(&self) -> Result<(), LiveKitError> {
         self.twirp("RoomService", "ListRooms", None, &json!({}))
@@ -461,7 +526,57 @@ pub struct WebhookEvent {
     #[serde(default)]
     pub participant: Option<ParticipantInfo>,
     #[serde(default, alias = "egressInfo")]
-    pub egress_info: Option<Value>,
+    pub egress_info: Option<EgressInfo>,
+}
+
+/// An Egress job (recording), as in webhooks and Egress answers.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct EgressInfo {
+    #[serde(default, alias = "egressId")]
+    pub egress_id: String,
+    #[serde(default, alias = "roomName")]
+    pub room_name: String,
+    /// `EGRESS_STARTING` … as a name or as the enum number.
+    #[serde(default)]
+    pub status: Value,
+    #[serde(default)]
+    pub error: String,
+}
+
+/// Where an Egress job stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EgressStatus {
+    Starting,
+    Active,
+    Ending,
+    Complete,
+    /// Failed, aborted or stopped at a limit.
+    Failed,
+}
+
+impl EgressInfo {
+    /// The job's status; unknown values count as starting.
+    #[must_use]
+    pub fn status(&self) -> EgressStatus {
+        let code = match &self.status {
+            Value::String(s) => match s.as_str() {
+                "EGRESS_ACTIVE" => 1,
+                "EGRESS_ENDING" => 2,
+                "EGRESS_COMPLETE" => 3,
+                "EGRESS_FAILED" | "EGRESS_ABORTED" | "EGRESS_LIMIT_REACHED" => 4,
+                _ => 0,
+            },
+            Value::Number(n) => n.as_i64().unwrap_or(0),
+            _ => 0,
+        };
+        match code {
+            1 => EgressStatus::Active,
+            2 => EgressStatus::Ending,
+            3 => EgressStatus::Complete,
+            4..=6 => EgressStatus::Failed,
+            _ => EgressStatus::Starting,
+        }
+    }
 }
 
 /// The room a webhook event is about.
@@ -527,6 +642,23 @@ mod tests {
         assert!(!other.verify_webhook(&token, body));
         let wrong_key = LiveKit::new("wss://x", "", "key2", "secret-secret-secret-secret-1234");
         assert!(!wrong_key.verify_webhook(&token, body));
+    }
+
+    #[test]
+    fn egress_status_parses_names_and_numbers() {
+        let info: EgressInfo = serde_json::from_value(json!({
+            "egressId": "EG_1", "roomName": "r", "status": "EGRESS_COMPLETE"
+        }))
+        .unwrap();
+        assert_eq!(info.egress_id, "EG_1");
+        assert_eq!(info.status(), EgressStatus::Complete);
+        let info: EgressInfo =
+            serde_json::from_value(json!({ "egress_id": "EG_2", "status": 1 })).unwrap();
+        assert_eq!(info.status(), EgressStatus::Active);
+        let info: EgressInfo =
+            serde_json::from_value(json!({ "status": "EGRESS_ABORTED" })).unwrap();
+        assert_eq!(info.status(), EgressStatus::Failed);
+        assert_eq!(EgressInfo::default().status(), EgressStatus::Starting);
     }
 
     #[test]

@@ -520,6 +520,41 @@ pub async fn poll(
     .into_response()
 }
 
+/// `DELETE /api/v1/guest/requests/{request_id}` — public: a waiting guest
+/// gives up. The request disappears from the moderators' lobby at once.
+#[utoipa::path(
+    delete, path = "/api/v1/guest/requests/{request_id}", tag = "guests",
+    responses((status = 204), (status = 404))
+)]
+pub async fn cancel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(request): Path<Uuid>,
+) -> Response {
+    let rid = request_id(&headers);
+    let removed = with_lobby(|map| {
+        match map.get(&request) {
+            Some(e) if e.state == LobbyState::Waiting => {}
+            // Decided requests stay readable; only waiting ones are withdrawn.
+            Some(_) => return Some(None),
+            None => return None,
+        }
+        map.remove(&request).map(|e| Some(e.meeting_id))
+    });
+    let meeting_id = match removed {
+        None => return not_found(&rid),
+        Some(None) => return StatusCode::NO_CONTENT.into_response(),
+        Some(Some(m)) => m,
+    };
+    if let Ok(client) = state.auth().db.pool.get().await
+        && let Ok(settings) = cdb::settings(&client).await
+        && let Some(lk) = LiveKit::from_settings(&settings)
+    {
+        ping_moderators(&lk, meeting_id).await;
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
 /// Guest token, as a query parameter.
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct GuestTokenQuery {
