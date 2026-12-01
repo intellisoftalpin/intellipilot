@@ -6,8 +6,8 @@ project, calendar redesign; 0.8.0); **phases 2 and 3 done** (calls backend
 and call UI; 0.8.1); phase 0 folded into them (verified against a real
 LiveKit server and in browsers); **phases 4–7 done** (guests, calendar views
 and recurrence, ringing, recording with a real LiveKit Egress; 0.8.2).
-Phase 8 (hardening) in progress: the 20-participant load test is still
-open.
+Phase 8 (hardening) done without a load test: the sizing figures below are
+estimates from LiveKit's published numbers, not measured on Pilot.
 
 Also lifts meetings out of projects: a top-level Meetings menu, and meetings
 whose project is optional.
@@ -194,7 +194,8 @@ is shown to everyone in the call.
   Calls → Recording** on. A host or co-host starts and stops recording in the
   call; meetings with "record automatically" start when the call goes live;
   recording stops when the last person leaves.
-- Sizing (20 people): LiveKit ≈ 2–4 vCPU; each active recording ≈ 2 vCPU;
+- Sizing (20 people, estimated, not load-tested): LiveKit ≈ 2–4 vCPU; each
+  active recording ≈ 2 vCPU;
   roughly 0.5–1 GB storage per recorded hour.
 
 ## Phases
