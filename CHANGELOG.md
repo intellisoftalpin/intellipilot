@@ -4,6 +4,12 @@ All notable changes to the IntelliPilot backend are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to Semantic Versioning.
 
+## [0.8.3] - 2026-12-01
+
+### Changed
+- Version kept in lockstep with the frontend 0.8.3, which fixes its CI and
+  release builds; no backend changes. `docker/.env.example` points at 0.8.3.
+
 ## [0.8.2] - 2026-12-01
 
 ### Added
