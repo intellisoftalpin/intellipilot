@@ -8,7 +8,18 @@ and this project adheres to Semantic Versioning.
 
 ### Changed
 - Version kept in lockstep with the frontend 0.8.3, which fixes its CI and
-  release builds; no backend changes. `docker/.env.example` points at 0.8.3.
+  release builds; no backend feature changes. `docker/.env.example` points
+  at 0.8.3.
+
+### Security
+- Dependencies updated for RustSec advisories published in December 2026:
+  `lettre` 0.11.27 (SMTP command and header injection, path traversal),
+  `serde_json` 1.0.157, `ammonia` 4.2.7 (XSS through the `set` tag),
+  `maxminddb` 0.34, `git2` 0.22, and `pasetors` 0.8.2 with `orion` 0.18.2.
+  Access tokens stay PASETO v4. The yanked `pin-project-lite` 0.2.17 and
+  `ecdsa` 0.17.0 are replaced.
+- The image's build stage uses `rust:1.94-bookworm`, matching the pinned
+  toolchain; `orion` 0.18.2 does not compile on the previous 1.88 base.
 
 ## [0.8.2] - 2026-12-01
 

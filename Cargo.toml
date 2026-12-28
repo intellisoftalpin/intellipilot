@@ -77,7 +77,7 @@ opentelemetry-otlp = { version = "0.26", features = ["grpc-tonic", "tonic"] }
 
 # Crypto + auth
 argon2 = { version = "0.5", features = ["std", "alloc", "password-hash"] }
-pasetors = { version = "0.7", default-features = false, features = ["std", "v4"] }
+pasetors = { version = "0.8", default-features = false, features = ["std", "v4"] }
 rand = { version = "0.8", features = ["std", "std_rng"] }
 subtle = "2"
 sha2 = "0.10"
@@ -98,7 +98,7 @@ ssh-key = { version = "0.6", default-features = false, features = ["ed25519", "a
 # `zlib-ng-compat` statically links zlib-ng so the binary has no runtime
 # `libz.so.1` dependency — required for the minimal distroless runtime image
 # (and arch-independent, unlike copying the system libz).
-git2 = { version = "0.21", default-features = false, features = ["ssh", "vendored-libgit2", "vendored-openssl", "zlib-ng-compat"] }
+git2 = { version = "0.22", default-features = false, features = ["ssh", "vendored-libgit2", "vendored-openssl", "zlib-ng-compat"] }
 base64 = "0.22"
 
 # Markdown + sanitization
@@ -143,7 +143,7 @@ regex = "1"
 # `flate2` (pure-Rust miniz_oxide backend, no zlib C dependency) unpacks the
 # published `.mmdb.gz`. The database file is never bundled in our image —
 # DB-IP Lite is CC BY 4.0 and the operator's own instance fetches it.
-maxminddb = { version = "0.30", default-features = false }
+maxminddb = { version = "0.34", default-features = false }
 flate2 = "1"
 
 # Dev / test
