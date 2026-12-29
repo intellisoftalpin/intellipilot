@@ -4,6 +4,13 @@ All notable changes to the IntelliPilot backend are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to Semantic Versioning.
 
+## [0.8.4] - 2026-12-29
+
+### Changed
+- Version kept in lockstep with the frontend 0.8.4 (instant meetings, the
+  copy-link button in calls and the red live banner); no backend changes.
+  `docker/.env.example` points at 0.8.4.
+
 ## [0.8.3] - 2026-12-01
 
 ### Changed
